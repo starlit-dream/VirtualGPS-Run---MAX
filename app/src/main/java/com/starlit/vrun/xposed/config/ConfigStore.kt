@@ -35,10 +35,12 @@ class ConfigStore(private val prefs: SharedPreferences) {
 
     fun read(): ModuleConfig {
         val pace = prefs.getInt(ConfigKeys.PACE, DEFAULT_PACE).coerceIn(MIN_PACE, MAX_PACE)
-        // 用 NaN 作为“没有配置起点”的哨兵，避免依赖 SharedPreferences.contains（远程 prefs 实现差异）。
-        val rawOriginLat = prefs.getDouble(ConfigKeys.ORIGIN_LAT, Double.NaN)
-        val rawOriginLng = prefs.getDouble(ConfigKeys.ORIGIN_LNG, Double.NaN)
-        val hasOrigin = !rawOriginLat.isNaN() && !rawOriginLng.isNaN()
+        // SharedPreferences 没有 double 类型：起点按 IEEE-754 原始位模式存成 long。
+        // 缺省 0L 的位模式正好是 0.0，作为“没有配置起点”的哨兵，避免依赖 prefs.contains
+        // （远程 prefs 实现有差异）；NaN 同样视为未设置。
+        val rawOriginLat = readOrigin(ConfigKeys.ORIGIN_LAT)
+        val rawOriginLng = readOrigin(ConfigKeys.ORIGIN_LNG)
+        val hasOrigin = rawOriginLat != null && rawOriginLng != null
         return ModuleConfig(
             enabled = prefs.getBoolean(ConfigKeys.ENABLED, true),
             paceSecPerKm = pace,
@@ -59,16 +61,26 @@ class ConfigStore(private val prefs: SharedPreferences) {
             .putString(ConfigKeys.ROUTE, config.routeJson)
             .putInt(ConfigKeys.REV, config.rev)
             .putBoolean(ConfigKeys.PAUSED, config.paused)
-        if (config.originLat != null && config.originLng != null) {
+        val originLat = config.originLat
+        val originLng = config.originLng
+        if (originLat != null && originLng != null) {
             editor
-                .putDouble(ConfigKeys.ORIGIN_LAT, config.originLat)
-                .putDouble(ConfigKeys.ORIGIN_LNG, config.originLng)
+                .putLong(ConfigKeys.ORIGIN_LAT, Double.doubleToRawLongBits(originLat))
+                .putLong(ConfigKeys.ORIGIN_LNG, Double.doubleToRawLongBits(originLng))
         } else {
             editor
                 .remove(ConfigKeys.ORIGIN_LAT)
                 .remove(ConfigKeys.ORIGIN_LNG)
         }
         editor.commit()
+    }
+
+    /** 读回用 [Double.doubleToRawLongBits] 写入的起点；未设置（0L / NaN）返回 null。 */
+    private fun readOrigin(key: String): Double? {
+        val bits = prefs.getLong(key, 0L)
+        if (bits == 0L) return null
+        val value = Double.longBitsToDouble(bits)
+        return if (value.isNaN()) null else value
     }
 
     companion object {
