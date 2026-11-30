@@ -16,13 +16,17 @@ import com.virtualrun.app.map.CoordinateConverter
 import com.virtualrun.app.model.Route
 import com.virtualrun.app.service.MockLocationService
 import com.virtualrun.app.xposed.XposedConfigWriter
+import com.virtualrun.app.xposedcfg.ConfigProvider
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import kotlin.math.roundToInt
@@ -32,6 +36,8 @@ data class XposedStatus(
     val rev: Int = 0,
     val paceSecPerKm: Int = ConfigStore.DEFAULT_PACE,
     val routePointCount: Int = 0,
+    /** 配置通道（ContentProvider）ping 结果：null = 还没检测。 */
+    val providerReachable: Boolean? = null,
 )
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
@@ -75,6 +81,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             paceSecPerKm = config.paceSecPerKm,
             routePointCount = countRoutePoints(config.routeJson),
         )
+        refreshProviderStatus()
+    }
+
+    /**
+     * 检测配置通道（[ConfigProvider]）能否被外部调用。
+     * 目标进程里的 hook 就是走这条通道读实时配置，所以这里 ping 通了基本可以确认通道可用。
+     */
+    fun refreshProviderStatus() {
+        viewModelScope.launch {
+            val reachable = withContext(Dispatchers.IO) {
+                ConfigProvider.ping(getApplication<Application>())
+            }
+            _xposedStatus.update { it.copy(providerReachable = reachable) }
+        }
     }
 
     private val stateReceiver = object : BroadcastReceiver() {
@@ -391,12 +411,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             originLat = originLat,
             originLng = originLng,
         )
-        _xposedStatus.value = XposedStatus(
-            enabled = next.enabled,
-            rev = next.rev,
-            paceSecPerKm = next.paceSecPerKm,
-            routePointCount = countRoutePoints(next.routeJson),
-        )
+        _xposedStatus.update {
+            it.copy(
+                enabled = next.enabled,
+                rev = next.rev,
+                paceSecPerKm = next.paceSecPerKm,
+                routePointCount = countRoutePoints(next.routeJson),
+            )
+        }
     }
 
     private fun buildRouteJson(points: List<LatLng>): String {

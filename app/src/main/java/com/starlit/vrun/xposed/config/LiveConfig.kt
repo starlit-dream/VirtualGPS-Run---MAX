@@ -3,6 +3,7 @@ package com.starlit.vrun.xposed.config
 import android.content.SharedPreferences
 import android.os.SystemClock
 import android.util.Log
+import com.starlit.vrun.xposed.Diagnostics
 import com.starlit.vrun.xposed.engine.GeoPoint
 import com.starlit.vrun.xposed.engine.RouteEngine
 import com.starlit.vrun.xposed.engine.RouteJson
@@ -10,27 +11,53 @@ import com.starlit.vrun.xposed.engine.RouteJson
 /**
  * 前端 App 与 hook 进程之间的实时配置通道。
  *
- * 前端每次修改都会写入 SharedPreferences 并把 [ConfigKeys.REV] 加一。这里持有
- * `getRemotePreferences("vrun_xposed")` 返回的引用，并记住上次读到的 rev：
+ * 读配置有两条通道（见 [ConfigSource]）：
  *
- * - 每次 [stateAt]（位置与传感器合成）最多每 500ms 读一次 rev；
- * - 只有 rev 变化时才重新读全部字段并重建 [RouteEngine]；
- * - 重建时以当前 [SystemClock.elapsedRealtimeNanos] 为时间起点，避免把开机以来的
- *   elapsedRealtime 当成路线时间，也不会把路线时钟拨回 0；
+ * 1. [ProviderSource]：直接 `ContentResolver.call` 前端 App 的
+ *    `com.virtualrun.app.xposedcfg.ConfigProvider`，每次拿到的都是调用时刻的实时快照，
+ *    不依赖 libxposed remote prefs 是否只是装载时的旧值；
+ * 2. [PrefsSource]：`getRemotePreferences("vrun_xposed")`，作为兜底。
+ *
+ * 节流语义：
+ *
+ * - 每 500ms 最多检查一次配置（[stateAt] 是 1Hz，正常就是每 500ms 一次）；
+ * - provider 通道的 Binder 往返限制为最多每 1s 一次（[PROVIDER_CALL_INTERVAL_NANOS]），
+ *   额度没到的那一轮直接跳过，不去读 prefs；
+ * - provider 抛异常 / 返回 null（Unknown URL、SecurityException、拿不到 Context 等）
+ *   时降级到 prefs，降级日志**只打一次**，之后每 10s 静默重试，恢复了自动切回；
+ * - 只有 rev 或字段真正变化时才重建 [RouteEngine]（重建会把路线时钟起点重置到现在，
+ *   所以绝不能在配置没变时重建）。
+ *
+ * 其余行为与之前一致：
+ *
+ * - 重建时以当前 [SystemClock.elapsedRealtimeNanos] 为时间起点；
  * - `paused=true` 时冻结位置与朝向，速度置 0；
  * - 路线为空时不移动：位置固定在起点（`originLat`/`originLng`，缺省 0,0），
- *   并且每秒最多打一条 WARN 提示用户"没有路线，注入不会移动"。
+ *   并且每秒最多打一条 WARN 提示用户“没有路线，注入不会移动”。
  */
 class LiveConfig(
     private val prefs: SharedPreferences?,
 ) {
     companion object {
         private const val REFRESH_INTERVAL_NANOS = 500_000_000L
+        private const val PROVIDER_CALL_INTERVAL_NANOS = 1_000_000_000L
+        private const val PROVIDER_RETRY_INTERVAL_NANOS = 10_000_000_000L
+        private const val CONFIG_SUMMARY_INTERVAL_MS = 5_000L
         private const val NO_ROUTE_WARN_INTERVAL_MS = 1_000L
         private const val TAG = "VgpsXposed"
     }
 
     private val lock = Any()
+
+    private val prefsSource: ConfigSource = PrefsSource(prefs)
+    private val providerSource: ConfigSource = ProviderSource.create()
+
+    /** 当前实际生效的通道名（`provider` / `prefs`），只用于日志。 */
+    private var sourceName: String = prefsSource.name
+    private var providerUsable = true
+    private var providerDowngradeLogged = false
+    private var providerRetryAtNanos = 0L
+    private var lastProviderCallAtNanos = Long.MIN_VALUE
 
     private var lastCheckedNanos = Long.MIN_VALUE
     private var lastRev = Int.MIN_VALUE
@@ -38,18 +65,25 @@ class LiveConfig(
 
     /** 当前路线是否为空（没有路线时不做任何位移）。 */
     private var routeEmpty = true
+    private var routePointCount = 0
 
     /** 没有路线时的固定起点；null 表示配置里也没有起点，按 0,0 处理。 */
     private var holdOrigin: GeoPoint? = null
 
     private var lastNoRouteWarnAtMs = Long.MIN_VALUE
+    private var lastConfigSummaryAtMs = Long.MIN_VALUE
     private var routeEngine = buildEngine(config, SystemClock.elapsedRealtimeNanos())
 
     private var frozenPosition: GeoPoint? = null
     private var frozenHeadingDeg = 0.0
 
     init {
+        Log.i(
+            TAG,
+            "config channels: provider=${ProviderSource.uriDescription()} + prefs=${ConfigKeys.PREFS}",
+        )
         refresh()
+        logConfigSummary()
     }
 
     /** 供日志诊断：当前配置的摘要。 */
@@ -57,15 +91,14 @@ class LiveConfig(
         var c = ModuleConfig()
         var empty = true
         var origin: GeoPoint? = null
+        var src = prefsSource.name
+        var points = 0
         synchronized(lock) {
             c = config
             empty = routeEmpty
             origin = holdOrigin
-        }
-        val count = try {
-            org.json.JSONArray(c.routeJson).length()
-        } catch (_: Throwable) {
-            0
+            src = sourceName
+            points = routePointCount
         }
         val first = try {
             val a = org.json.JSONArray(c.routeJson)
@@ -81,8 +114,8 @@ class LiveConfig(
         } else {
             "-"
         }
-        return "enabled=${c.enabled} pace=${c.paceSecPerKm} loop=${c.loop} rev=${c.rev} " +
-            "paused=${c.paused} route=$count first=$first hold=$hold"
+        return "src=$src enabled=${c.enabled} pace=${c.paceSecPerKm} loop=${c.loop} " +
+            "rev=${c.rev} paused=${c.paused} route=$points first=$first hold=$hold"
     }
 
     fun isEnabled(): Boolean {
@@ -98,7 +131,8 @@ class LiveConfig(
     fun hasRoute(): Boolean = synchronized(lock) { !routeEmpty }
 
     /**
-     * 轻量节流：最多每 500ms 读一次 rev（只读一个 int），rev 变化才读全量配置并重建引擎。
+     * 轻量节流：最多每 500ms 检查一次；provider 优先，不可用时用 prefs 的 rev 兜底。
+     * 只有 rev / 字段变化才读全量配置并重建引擎。
      */
     fun refresh() {
         val now = SystemClock.elapsedRealtimeNanos()
@@ -111,22 +145,44 @@ class LiveConfig(
             lastCheckedNanos = now
         }
 
+        if (providerDue(now)) {
+            val fromProvider = try {
+                providerSource.read()
+            } catch (t: Throwable) {
+                markProviderDown(t.message ?: t.javaClass.simpleName)
+                null
+            }
+            if (fromProvider != null) {
+                // 只有读到有效快照才算 provider 通道生效。
+                synchronized(lock) { sourceName = providerSource.name }
+                applyIfChanged(fromProvider, now)
+                return
+            }
+            // 拿不到有效快照：降级（降级日志只打一次），本轮继续走下面的 prefs 兜底。
+            markProviderDown("read() returned null")
+        } else if (providerUsable) {
+            // provider 通道生效中，1s 一次的调用额度还没到：这一轮不读 prefs。
+            return
+        }
+
+        // prefs 兜底通道（原有行为）：每 500ms 只读一个 rev，变了才读全量。
+        synchronized(lock) { sourceName = prefsSource.name }
         val rev = try {
             prefs?.getInt(ConfigKeys.REV, 0) ?: 0
         } catch (_: Throwable) {
             0
         }
-
-        synchronized(lock) {
-            if (rev == lastRev) return
-            lastRev = rev
-            config = try {
-                prefs?.let { ConfigStore(it).read() } ?: ModuleConfig()
-            } catch (_: Throwable) {
-                ModuleConfig()
-            }
-            routeEngine = buildEngine(config, SystemClock.elapsedRealtimeNanos())
+        val appliedRev = synchronized(lock) { lastRev }
+        if (rev == appliedRev) return
+        // prefs 的 rev 比当前生效配置还旧：说明拿到的是过期快照（就是这次要排查的那个问题），
+        // 不能用它把已经从 provider 读到的新配置覆盖回去。
+        if (appliedRev != Int.MIN_VALUE && rev < appliedRev) {
+            Diagnostics.event("prefs-stale", "prefs rev=$rev < applied rev=$appliedRev，跳过过期快照")
+            return
         }
+
+        val fromPrefs = prefsSource.read() ?: ModuleConfig()
+        applyIfChanged(fromPrefs, now)
     }
 
     /**
@@ -135,6 +191,7 @@ class LiveConfig(
      */
     fun stateAt(elapsedNanos: Long): RouteEngine.RouteState {
         refresh()
+        logConfigSummary()
         val (engine, cfg) = synchronized(lock) { routeEngine to config }
         warnIfNoRoute(cfg)
         val routeState = engine.stateAt(elapsedNanos)
@@ -155,6 +212,104 @@ class LiveConfig(
             headingDeg = heading,
             speedMps = 0.0,
             lap = 0,
+        )
+    }
+
+    /** 本轮是否该发起一次 provider 调用（正常 1s 一次，降级后 10s 静默重试）。 */
+    private fun providerDue(nowNanos: Long): Boolean {
+        var due = false
+        synchronized(lock) {
+            if (!providerUsable) {
+                if (nowNanos - providerRetryAtNanos >= PROVIDER_RETRY_INTERVAL_NANOS) {
+                    providerUsable = true
+                    lastProviderCallAtNanos = nowNanos
+                    due = true
+                }
+            } else if (lastProviderCallAtNanos == Long.MIN_VALUE ||
+                nowNanos - lastProviderCallAtNanos >= PROVIDER_CALL_INTERVAL_NANOS
+            ) {
+                lastProviderCallAtNanos = nowNanos
+                due = true
+            }
+        }
+        return due
+    }
+
+    /** provider 不可用 → 标记降级；降级日志只打一次。 */
+    private fun markProviderDown(reason: String) {
+        var shouldLog = false
+        synchronized(lock) {
+            if (providerUsable) {
+                providerUsable = false
+                providerRetryAtNanos = SystemClock.elapsedRealtimeNanos()
+                if (!providerDowngradeLogged) {
+                    providerDowngradeLogged = true
+                    shouldLog = true
+                }
+            }
+        }
+        if (shouldLog) {
+            Log.w(TAG, "config provider 不可用（$reason），降级到 remote prefs，之后静默重试")
+        }
+    }
+
+    /**
+     * 配置变化才应用：`ModuleConfig` 是 data class，rev 或任一字段变化都会重建引擎。
+     * 没变化时只同步 rev，避免每次 provider 调用都把路线时钟拨回起点。
+     */
+    private fun applyIfChanged(cfg: ModuleConfig, nowNanos: Long) {
+        val changed = synchronized(lock) { cfg != config }
+        if (!changed) {
+            synchronized(lock) { lastRev = cfg.rev }
+            return
+        }
+        synchronized(lock) {
+            lastRev = cfg.rev
+            config = cfg
+            routeEngine = buildEngine(cfg, nowNanos)
+        }
+        logConfigSummary()
+    }
+
+    /**
+     * 配置摘要单独打一条（5 秒节流，走 `VgpsXposed` tag）：
+     * `cfg src=provider rev=12 route=42 enabled=true ...`
+     */
+    private fun logConfigSummary() {
+        val now = SystemClock.elapsedRealtime()
+        val shouldLog = synchronized(lock) {
+            if (lastConfigSummaryAtMs != Long.MIN_VALUE &&
+                now - lastConfigSummaryAtMs < CONFIG_SUMMARY_INTERVAL_MS
+            ) {
+                false
+            } else {
+                lastConfigSummaryAtMs = now
+                true
+            }
+        }
+        if (!shouldLog) return
+
+        var cfg = ModuleConfig()
+        var points = 0
+        var src = prefsSource.name
+        var empty = true
+        var origin: GeoPoint? = null
+        synchronized(lock) {
+            cfg = config
+            points = routePointCount
+            src = sourceName
+            empty = routeEmpty
+            origin = holdOrigin
+        }
+        val originText = if (empty) {
+            origin?.let { "${it.lat},${it.lng}" } ?: "none"
+        } else {
+            "-"
+        }
+        Log.i(
+            TAG,
+            "cfg src=$src rev=${cfg.rev} route=$points enabled=${cfg.enabled} " +
+                "pace=${cfg.paceSecPerKm} loop=${cfg.loop} paused=${cfg.paused} origin=$originText",
         )
     }
 
@@ -195,6 +350,7 @@ class LiveConfig(
             null
         }
         routeEmpty = route.isEmpty()
+        routePointCount = route.size
         holdOrigin = origin
         return RouteEngine(
             route = route,

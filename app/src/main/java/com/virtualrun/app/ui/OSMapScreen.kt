@@ -166,6 +166,11 @@ fun OSMapScreen(viewModel: MainViewModel) {
         wasRunning = isRunning
     }
 
+    // 展开卡片时重新 ping 一次配置通道，确认 provider 是否真能被外部调用。
+    LaunchedEffect(xposedExpanded) {
+        if (xposedExpanded) viewModel.refreshProviderStatus()
+    }
+
     DisposableEffect(lifecycleOwner, mapView) {
         val activeMap = mapView
         val observer = LifecycleEventObserver { _, event ->
@@ -771,6 +776,16 @@ private fun XposedInjectionCard(
                             "rev ${status.rev} · 已注入 ${status.routePointCount} 个点 · 配速 ${formatPaceSeconds(status.paceSecPerKm)}"
                         },
                         fontSize = 13.sp,
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "数据源: " + when (status.providerReachable) {
+                            true -> "provider 正常"
+                            false -> "provider 不可达"
+                            null -> "检测中…"
+                        },
+                        fontSize = 12.sp,
+                        color = if (status.providerReachable == false) StopRed else Color.Gray,
                     )
                     Spacer(Modifier.height(4.dp))
                     Text(
