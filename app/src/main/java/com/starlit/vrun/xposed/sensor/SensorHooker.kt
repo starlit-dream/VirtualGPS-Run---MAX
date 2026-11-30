@@ -3,6 +3,7 @@ package com.starlit.vrun.xposed.sensor
 import android.hardware.Sensor
 import android.os.SystemClock
 import android.util.Log
+import com.starlit.vrun.xposed.Diagnostics
 import com.starlit.vrun.xposed.config.LiveConfig
 import com.starlit.vrun.xposed.engine.MotionSynth
 import io.github.libxposed.api.XposedModule
