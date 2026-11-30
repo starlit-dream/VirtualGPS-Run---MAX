@@ -122,6 +122,7 @@ class SettingsActivity : Activity() {
             paused = current.paused,
             originLat = current.originLat,
             originLng = current.originLng,
+            coordMode = current.coordMode,
         )
         store.write(config)
         updateRouteCount()

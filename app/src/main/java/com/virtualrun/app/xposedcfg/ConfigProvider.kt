@@ -102,6 +102,7 @@ class ConfigProvider : ContentProvider() {
                 .put("loop", config.loop)
                 .put("paused", config.paused)
                 .put("rev", config.rev)
+                .put("coordMode", config.coordMode)
                 .put("route", config.routeJson)
             val lat = config.originLat
             val lng = config.originLng

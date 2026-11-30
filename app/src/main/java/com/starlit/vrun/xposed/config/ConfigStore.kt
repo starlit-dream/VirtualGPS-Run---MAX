@@ -12,6 +12,9 @@ object ConfigKeys {
     const val REV = "rev"
     const val PAUSED = "paused"
 
+    /** 坐标模式：0=自动（地图点 GCJ-02 → WGS-84），1=原样，2=反向（WGS-84 → GCJ-02）。 */
+    const val COORD_MODE = "coordMode"
+
     /** 可选的起点（首个路线点，WGS-84），路线为空时 hook 端就停在这里。 */
     const val ORIGIN_LAT = "originLat"
     const val ORIGIN_LNG = "originLng"
@@ -26,6 +29,7 @@ data class ModuleConfig(
     val paused: Boolean = false,
     val originLat: Double? = null,
     val originLng: Double? = null,
+    val coordMode: Int = 0,
 ) {
     /** 起点是否完整可用。 */
     val hasOrigin: Boolean get() = originLat != null && originLng != null
@@ -50,6 +54,7 @@ class ConfigStore(private val prefs: SharedPreferences) {
             paused = prefs.getBoolean(ConfigKeys.PAUSED, false),
             originLat = if (hasOrigin) rawOriginLat else null,
             originLng = if (hasOrigin) rawOriginLng else null,
+            coordMode = prefs.getInt(ConfigKeys.COORD_MODE, 0).coerceIn(0, 2),
         )
     }
 
@@ -61,6 +66,7 @@ class ConfigStore(private val prefs: SharedPreferences) {
             .putString(ConfigKeys.ROUTE, config.routeJson)
             .putInt(ConfigKeys.REV, config.rev)
             .putBoolean(ConfigKeys.PAUSED, config.paused)
+            .putInt(ConfigKeys.COORD_MODE, config.coordMode.coerceIn(0, 2))
         val originLat = config.originLat
         val originLng = config.originLng
         if (originLat != null && originLng != null) {

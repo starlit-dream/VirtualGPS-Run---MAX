@@ -36,6 +36,8 @@ data class XposedStatus(
     val rev: Int = 0,
     val paceSecPerKm: Int = ConfigStore.DEFAULT_PACE,
     val routePointCount: Int = 0,
+    /** 坐标模式：0=自动，1=原样，2=反向。 */
+    val coordMode: Int = 0,
     /** 配置通道（ContentProvider）ping 结果：null = 还没检测。 */
     val providerReachable: Boolean? = null,
 )
@@ -80,6 +82,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             rev = config.rev,
             paceSecPerKm = config.paceSecPerKm,
             routePointCount = countRoutePoints(config.routeJson),
+            coordMode = config.coordMode,
         )
         refreshProviderStatus()
     }
@@ -247,6 +250,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         syncXposed(enabled = enabled)
     }
 
+    /** 切换坐标模式后立即按新模式重写当前路线，hook 端下次 provider 刷新即可生效。 */
+    fun setCoordMode(mode: Int) {
+        val nextMode = mode.coerceIn(0, 2)
+        syncXposed(
+            coordMode = nextMode,
+            routeJson = buildRouteJson(_routePoints.value, nextMode),
+        )
+    }
+
     /**
      * 把一个明显的位置（路线起点往北 100 米）写进配置，用于确认目标应用是否跟随。
      */
@@ -401,6 +413,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         paused: Boolean? = null,
         originLat: Double? = null,
         originLng: Double? = null,
+        coordMode: Int? = null,
     ) {
         val next = xposedWriter.write(
             enabled = enabled,
@@ -410,6 +423,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             paused = paused,
             originLat = originLat,
             originLng = originLng,
+            coordMode = coordMode,
         )
         _xposedStatus.update {
             it.copy(
@@ -417,17 +431,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 rev = next.rev,
                 paceSecPerKm = next.paceSecPerKm,
                 routePointCount = countRoutePoints(next.routeJson),
+                coordMode = next.coordMode,
             )
         }
     }
 
-    private fun buildRouteJson(points: List<LatLng>): String {
+    private fun buildRouteJson(points: List<LatLng>, coordMode: Int = _xposedStatus.value.coordMode): String {
         if (points.isEmpty()) return ""
         val arr = JSONArray()
         points.forEach { point ->
-            // 地图点击点是 GCJ-02（高德瓦片坐标系），注入给系统的必须是 WGS-84，
-            // 否则目标应用显示出来会整体偏几百米。
-            val (lat, lng) = CoordinateConverter.gcj02ToWgs84(point.latitude, point.longitude)
+            // 地图点击点是 GCJ-02（高德瓦片坐标系）。
+            // 0=自动：GCJ-02 → WGS-84；1=原样：不转换；2=反向：WGS-84 → GCJ-02。
+            val (lat, lng) = when (coordMode) {
+                1 -> point.latitude to point.longitude
+                2 -> CoordinateConverter.wgs84ToGcj02(point.latitude, point.longitude)
+                else -> CoordinateConverter.gcj02ToWgs84(point.latitude, point.longitude)
+            }
             arr.put(
                 JSONObject()
                     .put("lat", lat)

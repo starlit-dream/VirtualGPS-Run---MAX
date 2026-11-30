@@ -669,6 +669,7 @@ fun OSMapScreen(viewModel: MainViewModel) {
                 expanded = xposedExpanded,
                 onToggleExpanded = { xposedExpanded = !xposedExpanded },
                 onEnabledChange = { viewModel.setXposedEnabled(it) },
+                onCoordModeChange = { viewModel.setCoordMode(it) },
                 onSendTestPoint = { viewModel.sendXposedTestPoint() },
             )
         }
@@ -722,12 +723,14 @@ fun formatDuration(seconds: Long): String {
     return String.format("%d:%02d", minutes, secs)
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun XposedInjectionCard(
     status: XposedStatus,
     expanded: Boolean,
     onToggleExpanded: () -> Unit,
     onEnabledChange: (Boolean) -> Unit,
+    onCoordModeChange: (Int) -> Unit,
     onSendTestPoint: () -> Unit,
 ) {
     Card(
@@ -760,6 +763,21 @@ private fun XposedInjectionCard(
                         Switch(checked = status.enabled, onCheckedChange = onEnabledChange)
                     }
                     Spacer(Modifier.height(8.dp))
+                    Text("坐标模式", fontSize = 13.sp)
+                    Spacer(Modifier.height(4.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        listOf(0 to "自动", 1 to "原样", 2 to "反向").forEach { (mode, label) ->
+                            FilterChip(
+                                selected = status.coordMode == mode,
+                                onClick = { onCoordModeChange(mode) },
+                                label = { Text(label, fontSize = 12.sp) },
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(8.dp))
                     if (status.routePointCount == 0) {
                         Text(
                             "未设置路线，注入不会移动",
@@ -771,9 +789,9 @@ private fun XposedInjectionCard(
                     }
                     Text(
                         if (status.routePointCount == 0) {
-                            "rev ${status.rev} · 配速 ${formatPaceSeconds(status.paceSecPerKm)}"
+                            "rev ${status.rev} · 配速 ${formatPaceSeconds(status.paceSecPerKm)} · ${coordModeLabel(status.coordMode)}"
                         } else {
-                            "rev ${status.rev} · 已注入 ${status.routePointCount} 个点 · 配速 ${formatPaceSeconds(status.paceSecPerKm)}"
+                            "rev ${status.rev} · 已注入 ${status.routePointCount} 个点 · 配速 ${formatPaceSeconds(status.paceSecPerKm)} · ${coordModeLabel(status.coordMode)}"
                         },
                         fontSize = 13.sp,
                     )
@@ -819,4 +837,10 @@ private fun formatPaceSeconds(paceSecPerKm: Int): String {
     val min = paceSecPerKm / 60
     val sec = paceSecPerKm % 60
     return "${min}'${sec.toString().padStart(2, '0')}\""
+}
+
+private fun coordModeLabel(coordMode: Int): String = when (coordMode) {
+    1 -> "坐标 原样"
+    2 -> "坐标 反向"
+    else -> "坐标 自动"
 }

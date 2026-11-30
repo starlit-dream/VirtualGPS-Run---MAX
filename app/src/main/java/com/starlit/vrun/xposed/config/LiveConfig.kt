@@ -115,7 +115,7 @@ class LiveConfig(
             "-"
         }
         return "src=$src enabled=${c.enabled} pace=${c.paceSecPerKm} loop=${c.loop} " +
-            "rev=${c.rev} paused=${c.paused} route=$points first=$first hold=$hold"
+            "rev=${c.rev} paused=${c.paused} coord=${c.coordMode} route=$points first=$first hold=$hold"
     }
 
     fun isEnabled(): Boolean {
@@ -309,7 +309,8 @@ class LiveConfig(
         Log.i(
             TAG,
             "cfg src=$src rev=${cfg.rev} route=$points enabled=${cfg.enabled} " +
-                "pace=${cfg.paceSecPerKm} loop=${cfg.loop} paused=${cfg.paused} origin=$originText",
+                "pace=${cfg.paceSecPerKm} loop=${cfg.loop} paused=${cfg.paused} " +
+                "coord=${cfg.coordMode} origin=$originText",
         )
     }
 
