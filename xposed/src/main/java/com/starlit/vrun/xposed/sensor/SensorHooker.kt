@@ -76,7 +76,7 @@ class SensorHooker(
                 }
             }
 
-            chain.proceed(args)
+            chain.proceed(args.toTypedArray())
         }
     }
 
