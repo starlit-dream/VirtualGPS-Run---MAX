@@ -67,7 +67,7 @@ class SettingsActivity : Activity() {
         root.addView(paceInput)
 
         root.addView(TextView(this).apply {
-            text = "路线 JSON（留空使用内置矩形路线）"
+            text = "路线 JSON（留空则不移动，停在起点）"
             setPadding(0, dp(12), 0, 0)
         })
         routeInput = EditText(this).apply {
@@ -120,6 +120,8 @@ class SettingsActivity : Activity() {
             routeJson = routeInput.text.toString(),
             rev = current.rev + 1,
             paused = current.paused,
+            originLat = current.originLat,
+            originLng = current.originLng,
         )
         store.write(config)
         updateRouteCount()

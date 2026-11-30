@@ -11,6 +11,10 @@ object ConfigKeys {
     const val ROUTE = "route"
     const val REV = "rev"
     const val PAUSED = "paused"
+
+    /** 可选的起点（首个路线点，WGS-84），路线为空时 hook 端就停在这里。 */
+    const val ORIGIN_LAT = "originLat"
+    const val ORIGIN_LNG = "originLng"
 }
 
 data class ModuleConfig(
@@ -20,12 +24,21 @@ data class ModuleConfig(
     val routeJson: String = "",
     val rev: Int = 0,
     val paused: Boolean = false,
-)
+    val originLat: Double? = null,
+    val originLng: Double? = null,
+) {
+    /** 起点是否完整可用。 */
+    val hasOrigin: Boolean get() = originLat != null && originLng != null
+}
 
 class ConfigStore(private val prefs: SharedPreferences) {
 
     fun read(): ModuleConfig {
         val pace = prefs.getInt(ConfigKeys.PACE, DEFAULT_PACE).coerceIn(MIN_PACE, MAX_PACE)
+        // 用 NaN 作为“没有配置起点”的哨兵，避免依赖 SharedPreferences.contains（远程 prefs 实现差异）。
+        val rawOriginLat = prefs.getDouble(ConfigKeys.ORIGIN_LAT, Double.NaN)
+        val rawOriginLng = prefs.getDouble(ConfigKeys.ORIGIN_LNG, Double.NaN)
+        val hasOrigin = !rawOriginLat.isNaN() && !rawOriginLng.isNaN()
         return ModuleConfig(
             enabled = prefs.getBoolean(ConfigKeys.ENABLED, true),
             paceSecPerKm = pace,
@@ -33,18 +46,29 @@ class ConfigStore(private val prefs: SharedPreferences) {
             routeJson = prefs.getString(ConfigKeys.ROUTE, "") ?: "",
             rev = prefs.getInt(ConfigKeys.REV, 0),
             paused = prefs.getBoolean(ConfigKeys.PAUSED, false),
+            originLat = if (hasOrigin) rawOriginLat else null,
+            originLng = if (hasOrigin) rawOriginLng else null,
         )
     }
 
     fun write(config: ModuleConfig) {
-        prefs.edit()
+        val editor = prefs.edit()
             .putBoolean(ConfigKeys.ENABLED, config.enabled)
             .putInt(ConfigKeys.PACE, config.paceSecPerKm.coerceIn(MIN_PACE, MAX_PACE))
             .putBoolean(ConfigKeys.LOOP, config.loop)
             .putString(ConfigKeys.ROUTE, config.routeJson)
             .putInt(ConfigKeys.REV, config.rev)
             .putBoolean(ConfigKeys.PAUSED, config.paused)
-            .commit()
+        if (config.originLat != null && config.originLng != null) {
+            editor
+                .putDouble(ConfigKeys.ORIGIN_LAT, config.originLat)
+                .putDouble(ConfigKeys.ORIGIN_LNG, config.originLng)
+        } else {
+            editor
+                .remove(ConfigKeys.ORIGIN_LAT)
+                .remove(ConfigKeys.ORIGIN_LNG)
+        }
+        editor.commit()
     }
 
     companion object {

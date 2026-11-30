@@ -755,8 +755,21 @@ private fun XposedInjectionCard(
                         Switch(checked = status.enabled, onCheckedChange = onEnabledChange)
                     }
                     Spacer(Modifier.height(8.dp))
+                    if (status.routePointCount == 0) {
+                        Text(
+                            "未设置路线，注入不会移动",
+                            fontSize = 13.sp,
+                            color = StopRed,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        Spacer(Modifier.height(2.dp))
+                    }
                     Text(
-                        "rev ${status.rev} · 已注入 ${status.routePointCount} 个点 · 配速 ${formatPaceSeconds(status.paceSecPerKm)}",
+                        if (status.routePointCount == 0) {
+                            "rev ${status.rev} · 配速 ${formatPaceSeconds(status.paceSecPerKm)}"
+                        } else {
+                            "rev ${status.rev} · 已注入 ${status.routePointCount} 个点 · 配速 ${formatPaceSeconds(status.paceSecPerKm)}"
+                        },
                         fontSize = 13.sp,
                     )
                     Spacer(Modifier.height(4.dp))

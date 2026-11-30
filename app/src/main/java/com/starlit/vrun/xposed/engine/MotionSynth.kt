@@ -21,8 +21,8 @@ import kotlin.random.Random
  *              二者按构造自洽
  * - 步数     = 按配速换算步频（165–180 spm），DETECTOR 输出 1.0，COUNTER 单调累加
  *
- * 配置由 [LiveConfig] 实时提供；`paused=true` 时速度与位置冻结，加速度只剩重力 + 噪声，
- * 不产生步数。
+ * 配置由 [LiveConfig] 实时提供；`paused=true` 或没有路线时速度与位置冻结，
+ * 加速度只剩重力 + 噪声，不产生步数。
  */
 class MotionSynth(
     private val liveConfig: LiveConfig,
@@ -68,6 +68,7 @@ class MotionSynth(
     fun synthesize(elapsedNanos: Long): Frame {
         val state = liveConfig.stateAt(elapsedNanos)
         val paused = liveConfig.isPaused()
+        val holding = !liveConfig.hasRoute()
 
         val dt = if (lastNanos == null) {
             0.0
@@ -76,7 +77,7 @@ class MotionSynth(
         }
         lastNanos = elapsedNanos
 
-        if (paused) {
+        if (paused || holding) {
             return synthesizePaused(elapsedNanos, state)
         }
 
@@ -144,7 +145,7 @@ class MotionSynth(
     }
 
     private fun synthesizePaused(elapsedNanos: Long, state: RouteEngine.RouteState): Frame {
-        // 暂停时冻结导数状态，恢复后不会用暂停前的大间隔计算 dt 产生加速度尖峰。
+        // 暂停/没有路线时冻结导数状态，恢复后不会用暂停前的大间隔计算 dt 产生加速度尖峰。
         lastHeadingDeg = null
         lastSpeedMps = null
 

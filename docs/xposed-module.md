@@ -45,6 +45,8 @@
 | `route` | string | 路线 JSON 数组：`[{"lat":..,"lng":..}, ...]` |
 | `rev` | int | 每次前端修改 +1 |
 | `paused` | bool | 暂停：位置停在原地、速度 0、不产生步数 |
+| `originLat` | double? | 可选起点纬度（首个路线点，WGS-84） |
+| `originLng` | double? | 可选起点经度（首个路线点，WGS-84） |
 
 前端在选点、改配速、开关闭环、开始/停止、开关「Xposed 注入」、发送测试点时，都会写入
 配置并把 `rev` 加一。
@@ -57,7 +59,9 @@ Hook 端不每帧读盘。`LiveConfig` 持有 `getRemotePreferences("vrun_xposed
 - 只有 `rev` 变化时才重新读取全部字段并重建 `RouteEngine`；
 - 重建时以当前 `SystemClock.elapsedRealtimeNanos()` 作为路线时间起点，不会把开机以来的
   elapsedRealtime 当成路线时间，也不会把路线时钟拨回 0；
-- `paused=true` 时位置停在最后一次非暂停位置、速度 0，加速度只剩重力 + 噪声，步数不增加。
+- `paused=true` 时位置停在最后一次非暂停位置、速度 0，加速度只剩重力 + 噪声，步数不增加；
+- 路线为空时位置固定在起点（`originLat`/`originLng`，缺省 0,0）、速度 0、不产生步数，
+  并每秒最多打一条 WARN `no route configured, holding at origin`。
 
 `LiveConfig` 实现位置：
 `app/src/main/java/com/starlit/vrun/xposed/config/LiveConfig.kt`。
@@ -123,7 +127,8 @@ Hook 端不每帧读盘。`LiveConfig` 持有 `getRemotePreferences("vrun_xposed
 主界面底部新增可折叠的「Xposed 注入」区域，包含：
 
 - 注入总开关（对应 `enabled`）；
-- 状态行：`rev N · 已注入 M 个点 · 配速 X'YY"`；
+- 状态行：`rev N · 已注入 M 个点 · 配速 X'YY"`；路线点数为 0 时改为红字
+  「未设置路线，注入不会移动」；
 - 说明：改动会实时生效，目标应用需重启一次加载 hook；
 - 「发送测试点」按钮：把“路线起点往北 100 米”的位置写入配置并 `rev+1`，
   用于确认目标 App 是否跟随移动。
@@ -139,8 +144,10 @@ Hook 端不每帧读盘。`LiveConfig` 持有 `getRemotePreferences("vrun_xposed
    作弊判定，都无法由客户端注入绕过。
 4. **PendingIntent 定位回调**：`requestLocationUpdates` 的 `PendingIntent` 重载会被阻断
    （不注册真实定位），但无法在缺少目标 App Context 的情况下安全注入 location extra。
-5. **路线点数不足时回退内置路线**：`route` 为空或少于 2 个点时，`RouteJson.parse` 会退回
-   内置矩形示例路线；前端「清除」路线后，如果注入开关仍开启，hook 端会按内置路线移动。
+5. **没有路线时原地不动**：`route` 为空或少于 2 个点时，`RouteJson.parse` 返回空列表，
+   hook 端不再回退到内置演示路线，而是把位置固定在起点（首个路线点写入的
+   `originLat`/`originLng`，没有则 0,0），速度与步数为 0，并每秒最多打一条 WARN
+   `no route configured, holding at origin`。
 6. **配置变化会重建路线引擎**：`rev` 变化（包括暂停/恢复）都会重建 `RouteEngine`，路线
    时间从当前 `elapsedRealtimeNanos()` 重新开始；暂停时位置冻结在原地，但恢复后从新路线
    起点继续，不会从冻结点续跑。

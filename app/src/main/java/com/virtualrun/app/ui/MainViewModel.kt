@@ -159,9 +159,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
+        val isFirstPoint = currentPoints.isEmpty()
         _routePoints.value = currentPoints + latLng
         _isLoopMode.value = false
-        syncXposed(loop = false, routeJson = buildRouteJson(_routePoints.value))
+        // 第一个点就是用户的当前位置：作为“没有路线时”的固定起点写入配置。
+        // 地图点击是 GCJ-02，注入端用 WGS-84。
+        val origin = if (isFirstPoint) {
+            CoordinateConverter.gcj02ToWgs84(latLng.latitude, latLng.longitude)
+        } else {
+            null
+        }
+        syncXposed(
+            loop = false,
+            routeJson = buildRouteJson(_routePoints.value),
+            originLat = origin?.first,
+            originLng = origin?.second,
+        )
     }
 
     /**
@@ -366,6 +379,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         loop: Boolean? = null,
         routeJson: String? = null,
         paused: Boolean? = null,
+        originLat: Double? = null,
+        originLng: Double? = null,
     ) {
         val next = xposedWriter.write(
             enabled = enabled,
@@ -373,6 +388,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             loop = loop,
             routeJson = routeJson,
             paused = paused,
+            originLat = originLat,
+            originLng = originLng,
         )
         _xposedStatus.value = XposedStatus(
             enabled = next.enabled,

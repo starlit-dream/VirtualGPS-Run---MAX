@@ -25,6 +25,8 @@ class XposedConfigWriter(context: Context) {
         loop: Boolean? = null,
         routeJson: String? = null,
         paused: Boolean? = null,
+        originLat: Double? = null,
+        originLng: Double? = null,
     ): ModuleConfig {
         val current = store.read()
         val next = ModuleConfig(
@@ -34,6 +36,8 @@ class XposedConfigWriter(context: Context) {
             routeJson = routeJson ?: current.routeJson,
             rev = current.rev + 1,
             paused = paused ?: current.paused,
+            originLat = originLat ?: current.originLat,
+            originLng = originLng ?: current.originLng,
         )
         store.write(next)
         return next

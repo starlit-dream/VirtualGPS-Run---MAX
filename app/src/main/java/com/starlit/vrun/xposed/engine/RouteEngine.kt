@@ -15,12 +15,16 @@ import kotlin.math.sin
  * 2. 全路线约 3 米等距重采样；
  * 3. 闭环时每圈给一个轻微偏移，避免每圈轨迹完全重合；
  * 4. 用单调时钟推进，输出位置、朝向与速度。
+ *
+ * 路线为空时不做任何插值：位置固定在 [holdOrigin]（没有配置起点时用 0,0），
+ * 速度恒为 0，由上层负责提示用户。
  */
 class RouteEngine(
     route: List<GeoPoint>,
     private val loop: Boolean,
     private val paceSecPerKm: Int,
     private val startNanos: Long = 0L,
+    holdOrigin: GeoPoint? = null,
 ) {
     companion object {
         private const val RESAMPLE_STEP_M = 3.0
@@ -42,18 +46,42 @@ class RouteEngine(
     private val cum: DoubleArray
     private val totalM: Double
 
+    /** 没有路线时的固定位置；非 null 表示当前处于"原地不动"状态。 */
+    private val holdPoint: GeoPoint?
+
     init {
-        val raw = route.ifEmpty { RouteJson.defaultRoute() }
-        origin = raw.first()
-        val planar = raw.map { GeoMath.toPlanar(it, origin) }
-        val rounded = roundedPolyline(planar, CORNER_RADIUS_M)
-        val closed = if (loop) closeLoop(rounded) else rounded
-        sampled = resample(closed, RESAMPLE_STEP_M)
-        cum = cumulative(sampled)
-        totalM = if (cum.isEmpty()) 0.0 else cum[cum.size - 1]
+        if (route.isEmpty()) {
+            holdPoint = holdOrigin ?: GeoPoint(0.0, 0.0)
+            origin = holdPoint
+            sampled = emptyList()
+            cum = DoubleArray(0)
+            totalM = 0.0
+        } else {
+            holdPoint = null
+            origin = route.first()
+            val planar = route.map { GeoMath.toPlanar(it, origin) }
+            val rounded = roundedPolyline(planar, CORNER_RADIUS_M)
+            val closed = if (loop) closeLoop(rounded) else rounded
+            sampled = resample(closed, RESAMPLE_STEP_M)
+            cum = cumulative(sampled)
+            totalM = if (cum.isEmpty()) 0.0 else cum[cum.size - 1]
+        }
     }
 
+    /** 没有路线时位置固定在起点、速度为 0。 */
+    val isHolding: Boolean get() = holdPoint != null
+
     fun stateAt(elapsedNanos: Long): RouteState {
+        holdPoint?.let { hold ->
+            return RouteState(
+                elapsedNanos = elapsedNanos,
+                position = hold,
+                headingDeg = 0.0,
+                speedMps = 0.0,
+                lap = 0,
+            )
+        }
+
         val t = (elapsedNanos - startNanos).coerceAtLeast(0L) / 1e9
         val baseSpeed = 1000.0 / paceSecPerKm.coerceIn(120, 900)
 
