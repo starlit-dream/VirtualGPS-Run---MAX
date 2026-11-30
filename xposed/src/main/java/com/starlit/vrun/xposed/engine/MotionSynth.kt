@@ -1,0 +1,219 @@
+package com.starlit.vrun.xposed.engine
+
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.exp
+import kotlin.math.ln
+import kotlin.math.pow
+import kotlin.math.sin
+import kotlin.math.sqrt
+import kotlin.random.Random
+
+/**
+ * 五路运动信号合成器，所有通道共用同一个单调时间基准
+ * （由调用方传入 SystemClock.elapsedRealtimeNanos()）。
+ *
+ * - 加速度计 = 机体系线性加速度 + 重力分量 + 每步一次高斯冲击 + 噪声
+ * - 陀螺仪   = 偏航角速度 + 零偏 + 噪声
+ * - 旋转矢量 = 对陀螺积分得到的四元数；加速度计里的重力方向由该四元数旋出，
+ *              二者按构造自洽
+ * - 步数     = 按配速换算步频（165–180 spm），DETECTOR 输出 1.0，COUNTER 单调累加
+ */
+class MotionSynth(
+    private val routeEngine: RouteEngine,
+    private val paceSecPerKm: Int,
+) {
+    companion object {
+        private const val GRAVITY = 9.80665
+        private const val PITCH_DEG = 8.0
+
+        private val GYRO_BIAS = doubleArrayOf(0.0015, -0.0008, 0.001)
+
+        private const val ACCEL_NOISE = 0.06
+        private const val GYRO_NOISE = 0.003
+
+        private const val STEP_IMPULSE_AMP = 3.0
+        private const val STEP_IMPULSE_SIGMA_S = 0.014
+        private const val STEP_IMPULSE_SUPPORT_S = 0.06
+    }
+
+    data class Frame(
+        val elapsedNanos: Long,
+        val accel: FloatArray,
+        val gyro: FloatArray,
+        val rotationVector: FloatArray,
+        val stepDetected: Boolean,
+        val stepCounter: Int,
+    )
+
+    private data class StepInfo(val detected: Boolean, val count: Int)
+
+    private val random = Random.Default
+
+    private var lastNanos: Long? = null
+    private var lastHeadingDeg: Double? = null
+    private var lastSpeedMps: Double? = null
+
+    private var quat = doubleArrayOf(0.0, 0.0, 0.0, 1.0)
+    private var quatInitialized = false
+
+    private var stepCounter = 0
+    private var lastStepNanos = Long.MIN_VALUE
+    private var lastStepCenterNanos = Long.MIN_VALUE
+
+    fun synthesize(elapsedNanos: Long): Frame {
+        val state = routeEngine.stateAt(elapsedNanos)
+
+        val dt = if (lastNanos == null) {
+            0.0
+        } else {
+            (elapsedNanos - lastNanos!!).coerceAtLeast(0L) / 1e9
+        }
+        lastNanos = elapsedNanos
+
+        val headingRad = Math.toRadians(state.headingDeg)
+        val yawRate = if (lastHeadingDeg != null && dt > 0.0) {
+            angleDiffRad(headingRad, Math.toRadians(lastHeadingDeg!!)) / dt
+        } else {
+            0.0
+        }
+        lastHeadingDeg = state.headingDeg
+
+        val forwardAccel = if (lastSpeedMps != null && dt > 0.0) {
+            (state.speedMps - lastSpeedMps!!) / dt
+        } else {
+            0.0
+        }
+        lastSpeedMps = state.speedMps
+        val lateralAccel = state.speedMps * yawRate
+
+        val pitch = Math.toRadians(PITCH_DEG)
+        // 假设手机竖直握持、机身绕自身 z 轴随偏航转动，带一个恒定小俯仰角。
+        val omegaBody = doubleArrayOf(
+            -yawRate * sin(pitch),
+            0.0,
+            yawRate * cos(pitch),
+        )
+
+        if (!quatInitialized) {
+            quat = fromYawPitch(headingRad, pitch)
+            quatInitialized = true
+        } else if (dt > 0.0) {
+            integrateGyro(omegaBody, dt)
+        }
+
+        // 重力方向直接由积分出的四元数旋转得到，保证与旋转矢量自洽。
+        val gravityBody = rotateVector(doubleArrayOf(0.0, 0.0, -GRAVITY), conjugate(quat))
+
+        val step = stepState(elapsedNanos)
+        val stepImpulse = stepImpulseAt(elapsedNanos)
+
+        val accel = FloatArray(3)
+        accel[0] = (gravityBody[0] + forwardAccel + stepImpulse + gauss(ACCEL_NOISE)).toFloat()
+        accel[1] = (gravityBody[1] + lateralAccel + gauss(ACCEL_NOISE)).toFloat()
+        accel[2] = (gravityBody[2] + gauss(ACCEL_NOISE * 0.5)).toFloat()
+
+        val gyro = FloatArray(3)
+        for (i in 0 until 3) {
+            gyro[i] = (omegaBody[i] + GYRO_BIAS[i] + gauss(GYRO_NOISE)).toFloat()
+        }
+
+        val rotationVector = FloatArray(4)
+        for (i in 0 until 4) {
+            rotationVector[i] = quat[i].toFloat()
+        }
+
+        return Frame(
+            elapsedNanos = elapsedNanos,
+            accel = accel,
+            gyro = gyro,
+            rotationVector = rotationVector,
+            stepDetected = step.detected,
+            stepCounter = step.count,
+        )
+    }
+
+    private fun stepState(elapsedNanos: Long): StepInfo {
+        if (lastStepNanos == Long.MIN_VALUE) {
+            lastStepNanos = elapsedNanos
+            lastStepCenterNanos = elapsedNanos - (STEP_IMPULSE_SUPPORT_S * 1e9).toLong()
+            return StepInfo(false, 0)
+        }
+
+        val interval = stepIntervalNanos()
+        var detected = false
+        while (elapsedNanos - lastStepNanos >= interval) {
+            lastStepNanos += interval
+            lastStepCenterNanos = lastStepNanos
+            stepCounter++
+            detected = true
+        }
+        return StepInfo(detected, stepCounter)
+    }
+
+    private fun stepIntervalNanos(): Long {
+        val cadence = (180.0 - (paceSecPerKm - 180.0) * 0.10).coerceIn(165.0, 180.0)
+        return (60.0 / cadence * 1_000_000_000.0).toLong()
+    }
+
+    private fun stepImpulseAt(elapsedNanos: Long): Double {
+        if (lastStepCenterNanos == Long.MIN_VALUE) return 0.0
+        val dt = (elapsedNanos - lastStepCenterNanos) / 1e9
+        if (abs(dt) > STEP_IMPULSE_SUPPORT_S) return 0.0
+        return STEP_IMPULSE_AMP * exp(-0.5 * (dt / STEP_IMPULSE_SIGMA_S).pow(2))
+    }
+
+    private fun fromYawPitch(yaw: Double, pitch: Double): DoubleArray {
+        val qz = doubleArrayOf(0.0, 0.0, sin(yaw / 2.0), cos(yaw / 2.0))
+        val qy = doubleArrayOf(0.0, sin(pitch / 2.0), 0.0, cos(pitch / 2.0))
+        return quatMul(qz, qy)
+    }
+
+    private fun integrateGyro(omega: DoubleArray, dt: Double) {
+        val half = dt / 2.0
+        val dq = normalize4(
+            doubleArrayOf(omega[0] * half, omega[1] * half, omega[2] * half, 1.0),
+        )
+        quat = normalize4(quatMul(quat, dq))
+    }
+
+    private fun quatMul(a: DoubleArray, b: DoubleArray): DoubleArray {
+        val ax = a[0]; val ay = a[1]; val az = a[2]; val aw = a[3]
+        val bx = b[0]; val by = b[1]; val bz = b[2]; val bw = b[3]
+        return doubleArrayOf(
+            aw * bx + ax * bw + ay * bz - az * by,
+            aw * by - ax * bz + ay * bw + az * bx,
+            aw * bz + ax * by - ay * bx + az * bw,
+            aw * bw - ax * bx - ay * by - az * bz,
+        )
+    }
+
+    private fun conjugate(q: DoubleArray): DoubleArray = doubleArrayOf(-q[0], -q[1], -q[2], q[3])
+
+    private fun rotateVector(v: DoubleArray, q: DoubleArray): DoubleArray {
+        val qv = doubleArrayOf(v[0], v[1], v[2], 0.0)
+        val t = quatMul(q, qv)
+        val r = quatMul(t, conjugate(q))
+        return doubleArrayOf(r[0], r[1], r[2])
+    }
+
+    private fun normalize4(v: DoubleArray): DoubleArray {
+        val n = sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2] + v[3] * v[3])
+        if (n < 1e-12) return doubleArrayOf(0.0, 0.0, 0.0, 1.0)
+        return doubleArrayOf(v[0] / n, v[1] / n, v[2] / n, v[3] / n)
+    }
+
+    private fun angleDiffRad(a: Double, b: Double): Double {
+        var d = a - b
+        while (d > PI) d -= 2 * PI
+        while (d < -PI) d += 2 * PI
+        return d
+    }
+
+    private fun gauss(sigma: Double): Double {
+        val u1 = random.nextDouble(1e-12, 1.0)
+        val u2 = random.nextDouble()
+        return sqrt(-2.0 * ln(u1)) * cos(2.0 * PI * u2) * sigma
+    }
+}
