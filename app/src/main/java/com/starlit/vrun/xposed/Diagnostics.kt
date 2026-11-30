@@ -34,6 +34,16 @@ object Diagnostics {
     }
 
     fun event(name: String, detail: String) {
-        Log.i(TAG, "$name $detail")
+        val now = android.os.SystemClock.elapsedRealtime()
+        val shouldLog = synchronized(lastLogAt) {
+            val last = lastLogAt["event:$name"] ?: 0L
+            if (now - last >= INTERVAL_MS) {
+                lastLogAt["event:$name"] = now
+                true
+            } else {
+                false
+            }
+        }
+        if (shouldLog) Log.i(TAG, "$name $detail")
     }
 }

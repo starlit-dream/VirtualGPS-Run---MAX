@@ -164,6 +164,11 @@ class LocationHooker(
             try {
                 Diagnostics.hit("feed:$provider")
                 val loc = locationFactory.mockLocation(provider, SystemClock.elapsedRealtimeNanos())
+                Diagnostics.event(
+                    "feed",
+                    "$provider lat=${"%.6f".format(loc.latitude)} lng=${"%.6f".format(loc.longitude)} " +
+                        "spd=${"%.2f".format(loc.speed)} acc=${loc.accuracy}",
+                )
                 if (executor != null) {
                     executor.execute { listener.onLocationChanged(loc) }
                 } else {
