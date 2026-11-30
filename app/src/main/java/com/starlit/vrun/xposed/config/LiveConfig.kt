@@ -39,6 +39,27 @@ class LiveConfig(
         refresh()
     }
 
+    /** 供日志诊断：当前配置的摘要。 */
+    fun describe(): String {
+        val c = synchronized(lock) { config }
+        val count = try {
+            org.json.JSONArray(c.routeJson).length()
+        } catch (_: Throwable) {
+            0
+        }
+        val first = try {
+            val a = org.json.JSONArray(c.routeJson)
+            if (a.length() > 0) {
+                val o = a.getJSONObject(0)
+                "${o.optDouble("lat")},${o.optDouble("lng")}"
+            } else "-"
+        } catch (_: Throwable) {
+            "-"
+        }
+        return "enabled=${c.enabled} pace=${c.paceSecPerKm} loop=${c.loop} rev=${c.rev} " +
+            "paused=${c.paused} route=$count first=$first"
+    }
+
     fun isEnabled(): Boolean {
         refresh()
         return synchronized(lock) { config.enabled }

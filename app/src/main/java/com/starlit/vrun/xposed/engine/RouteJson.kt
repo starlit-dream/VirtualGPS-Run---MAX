@@ -1,8 +1,11 @@
 package com.starlit.vrun.xposed.engine
 
+import android.util.Log
 import org.json.JSONArray
 
 object RouteJson {
+
+    private const val TAG = "VgpsXposedRoute"
 
     /**
      * 解析配置里的路线 JSON。格式：
@@ -10,7 +13,10 @@ object RouteJson {
      * 兼容 latitude/longitude 键名；解析失败或点数不足时退回内置矩形示例路线。
      */
     fun parse(json: String?): List<GeoPoint> {
-        if (json.isNullOrBlank()) return defaultRoute()
+        if (json.isNullOrBlank()) {
+            Log.w(TAG, "route is empty in config, fallback to built-in demo route (Shanghai)")
+            return defaultRoute()
+        }
         return try {
             val arr = JSONArray(json)
             val points = ArrayList<GeoPoint>(arr.length())
@@ -20,8 +26,15 @@ object RouteJson {
                 val lng = if (obj.has("lng")) obj.getDouble("lng") else obj.getDouble("longitude")
                 points.add(GeoPoint(lat, lng))
             }
-            if (points.size < 2) defaultRoute() else points
-        } catch (_: Throwable) {
+            if (points.size < 2) {
+                Log.w(TAG, "route has ${points.size} points, fallback to built-in demo route")
+                defaultRoute()
+            } else {
+                Log.i(TAG, "route loaded: ${points.size} points, first=${points.first()}")
+                points
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "route json invalid (${t.message}), fallback to built-in demo route")
             defaultRoute()
         }
     }

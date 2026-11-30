@@ -48,7 +48,7 @@ class XposedEntry : XposedModule() {
                 log(Log.INFO, TAG, "module disabled, skip package=$pkg")
                 return
             }
-            log(Log.INFO, TAG, "hook package=$pkg")
+            log(Log.INFO, TAG, "hook package=$pkg " + liveConfig.describe())
 
             LocationHooker(this, liveConfig).install()
             SensorHooker(this, liveConfig).install()
