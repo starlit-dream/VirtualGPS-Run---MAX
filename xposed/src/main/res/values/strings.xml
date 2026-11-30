@@ -1,5 +1,0 @@
-<?xml version="1.0" encoding="utf-8"?>
-<resources>
-    <string name="app_name">VGPS Xposed</string>
-    <string name="xposed_description">VirtualGPS-Run 进程内位置与传感器模拟模块（现代 libxposed API）</string>
-</resources>

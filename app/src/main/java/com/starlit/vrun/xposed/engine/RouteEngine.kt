@@ -20,6 +20,7 @@ class RouteEngine(
     route: List<GeoPoint>,
     private val loop: Boolean,
     private val paceSecPerKm: Int,
+    private val startNanos: Long = 0L,
 ) {
     companion object {
         private const val RESAMPLE_STEP_M = 3.0
@@ -53,7 +54,7 @@ class RouteEngine(
     }
 
     fun stateAt(elapsedNanos: Long): RouteState {
-        val t = elapsedNanos.coerceAtLeast(0L) / 1e9
+        val t = (elapsedNanos - startNanos).coerceAtLeast(0L) / 1e9
         val baseSpeed = 1000.0 / paceSecPerKm.coerceIn(120, 900)
 
         // 温和的速度波动，且保证速度恒为正、距离单调递增。

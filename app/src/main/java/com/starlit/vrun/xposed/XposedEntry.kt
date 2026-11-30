@@ -1,11 +1,11 @@
 package com.starlit.vrun.xposed
 
+import android.content.SharedPreferences
 import android.os.Build
 import android.util.Log
 import androidx.annotation.RequiresApi
 import com.starlit.vrun.xposed.config.ConfigKeys
-import com.starlit.vrun.xposed.config.ConfigStore
-import com.starlit.vrun.xposed.config.ModuleConfig
+import com.starlit.vrun.xposed.config.LiveConfig
 import com.starlit.vrun.xposed.location.LocationHooker
 import com.starlit.vrun.xposed.sensor.SensorHooker
 import io.github.libxposed.api.XposedModule
@@ -13,7 +13,7 @@ import io.github.libxposed.api.XposedModuleInterface
 
 /**
  * 现代 libxposed 模块入口（META-INF/xposed/java_init.list 引用此类）。
- * 默认作用域为“所有应用”，但跳过 android 系统包自身与本模块自身包名。
+ * 模块与前端同包（com.virtualrun.app），但会跳过自身包，避免 hook 自己。
  */
 class XposedEntry : XposedModule() {
 
@@ -43,35 +43,35 @@ class XposedEntry : XposedModule() {
                 return
             }
 
-            val config = loadConfig()
-            if (!config.enabled) {
+            val liveConfig = LiveConfig(remotePrefs())
+            if (!liveConfig.isEnabled()) {
                 log(Log.INFO, TAG, "module disabled, skip package=$pkg")
                 return
             }
-            log(Log.INFO, TAG, "hook package=$pkg pace=${config.paceSecPerKm} loop=${config.loop}")
+            log(Log.INFO, TAG, "hook package=$pkg")
 
-            LocationHooker(this, config).install()
-            SensorHooker(this, config).install()
+            LocationHooker(this, liveConfig).install()
+            SensorHooker(this, liveConfig).install()
         } catch (t: Throwable) {
             log(Log.ERROR, TAG, "install hooks failed for $pkg", t)
+        }
+    }
+
+    private fun remotePrefs(): SharedPreferences? {
+        return try {
+            getRemotePreferences(ConfigKeys.PREFS)
+        } catch (t: Throwable) {
+            log(Log.WARN, TAG, "remote prefs unavailable, use defaults: ${t.message}")
+            null
         }
     }
 
     private fun isSkippedPackage(pkg: String): Boolean {
         // android 系统包自身。
         if (pkg == "android" || pkg.startsWith("android.")) return true
-        // 本模块自身包名。
+        // 本模块自身包名（单 APK 化后即 com.virtualrun.app）。
         val self = selfPackageName ?: moduleApplicationInfo.packageName
         if (pkg == self) return true
         return false
-    }
-
-    private fun loadConfig(): ModuleConfig {
-        return try {
-            ConfigStore(getRemotePreferences(ConfigKeys.PREFS)).read()
-        } catch (t: Throwable) {
-            log(Log.WARN, TAG, "remote prefs unavailable, use defaults: ${t.message}")
-            ModuleConfig()
-        }
     }
 }

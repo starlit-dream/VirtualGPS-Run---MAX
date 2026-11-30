@@ -1,17 +1,17 @@
 package com.starlit.vrun.xposed.location
 
 import android.location.Location
-import com.starlit.vrun.xposed.engine.RouteEngine
+import com.starlit.vrun.xposed.config.LiveConfig
 import kotlin.math.sin
 
 /**
  * 用运动合成引擎构造 Location 对象。
  * provider 名称由调用方传入并原样保留；isMock / isFromMockProvider 恒为 false。
  */
-class LocationFactory(private val routeEngine: RouteEngine) {
+class LocationFactory(private val liveConfig: LiveConfig) {
 
     fun mockLocation(provider: String, elapsedNanos: Long): Location {
-        val state = routeEngine.stateAt(elapsedNanos)
+        val state = liveConfig.stateAt(elapsedNanos)
         val loc = Location(provider)
         loc.latitude = state.position.lat
         loc.longitude = state.position.lng

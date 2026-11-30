@@ -9,6 +9,8 @@ object ConfigKeys {
     const val PACE = "paceSecPerKm"
     const val LOOP = "loop"
     const val ROUTE = "route"
+    const val REV = "rev"
+    const val PAUSED = "paused"
 }
 
 data class ModuleConfig(
@@ -16,6 +18,8 @@ data class ModuleConfig(
     val paceSecPerKm: Int = 330,
     val loop: Boolean = true,
     val routeJson: String = "",
+    val rev: Int = 0,
+    val paused: Boolean = false,
 )
 
 class ConfigStore(private val prefs: SharedPreferences) {
@@ -27,6 +31,8 @@ class ConfigStore(private val prefs: SharedPreferences) {
             paceSecPerKm = pace,
             loop = prefs.getBoolean(ConfigKeys.LOOP, true),
             routeJson = prefs.getString(ConfigKeys.ROUTE, "") ?: "",
+            rev = prefs.getInt(ConfigKeys.REV, 0),
+            paused = prefs.getBoolean(ConfigKeys.PAUSED, false),
         )
     }
 
@@ -36,7 +42,9 @@ class ConfigStore(private val prefs: SharedPreferences) {
             .putInt(ConfigKeys.PACE, config.paceSecPerKm.coerceIn(MIN_PACE, MAX_PACE))
             .putBoolean(ConfigKeys.LOOP, config.loop)
             .putString(ConfigKeys.ROUTE, config.routeJson)
-            .apply()
+            .putInt(ConfigKeys.REV, config.rev)
+            .putBoolean(ConfigKeys.PAUSED, config.paused)
+            .commit()
     }
 
     companion object {

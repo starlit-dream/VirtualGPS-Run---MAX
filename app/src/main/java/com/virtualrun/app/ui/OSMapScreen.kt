@@ -30,6 +30,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -100,6 +101,7 @@ fun OSMapScreen(viewModel: MainViewModel) {
     val lapCount by viewModel.lapCount.collectAsState()
     val isLoopMode by viewModel.isLoopMode.collectAsState()
     val currentSpeed by viewModel.speed.collectAsState()
+    val xposedStatus by viewModel.xposedStatus.collectAsState()
     val latestIsRunning by rememberUpdatedState(isRunning)
     val latestIsLoopMode by rememberUpdatedState(isLoopMode)
 
@@ -117,6 +119,7 @@ fun OSMapScreen(viewModel: MainViewModel) {
     var lastCameraFollowAt by remember { mutableLongStateOf(0L) }
     var wasRunning by remember { mutableStateOf(false) }
     var uiError by remember { mutableStateOf<RunUiError?>(null) }
+    var xposedExpanded by remember { mutableStateOf(false) }
 
     val animatedProgress = remember { Animatable(0f) }
     var animatedProgressLap by remember { mutableIntStateOf(0) }
@@ -655,6 +658,14 @@ fun OSMapScreen(viewModel: MainViewModel) {
                     }
                 }
             }
+
+            XposedInjectionCard(
+                status = xposedStatus,
+                expanded = xposedExpanded,
+                onToggleExpanded = { xposedExpanded = !xposedExpanded },
+                onEnabledChange = { viewModel.setXposedEnabled(it) },
+                onSendTestPoint = { viewModel.sendXposedTestPoint() },
+            )
         }
     }
 
@@ -704,4 +715,73 @@ fun formatDuration(seconds: Long): String {
     val minutes = seconds / 60
     val secs = seconds % 60
     return String.format("%d:%02d", minutes, secs)
+}
+
+@Composable
+private fun XposedInjectionCard(
+    status: XposedStatus,
+    expanded: Boolean,
+    onToggleExpanded: () -> Unit,
+    onEnabledChange: (Boolean) -> Unit,
+    onSendTestPoint: () -> Unit,
+) {
+    Card(
+        modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
+        shape = RoundedCornerShape(16.dp),
+        elevation = CardDefaults.cardElevation(5.dp)
+    ) {
+        Column(Modifier.padding(12.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth().clickable { onToggleExpanded() },
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("Xposed 注入", fontWeight = FontWeight.Bold)
+                Icon(
+                    if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                    contentDescription = if (expanded) "收起 Xposed 注入" else "展开 Xposed 注入",
+                )
+            }
+
+            AnimatedVisibility(visible = expanded) {
+                Column {
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("启用注入")
+                        Switch(checked = status.enabled, onCheckedChange = onEnabledChange)
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        "rev ${status.rev} · 已注入 ${status.routePointCount} 个点 · 配速 ${formatPaceSeconds(status.paceSecPerKm)}",
+                        fontSize = 13.sp,
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "改动会实时生效，目标应用需重启一次加载 hook",
+                        fontSize = 11.sp,
+                        color = Color.Gray,
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Button(
+                        onClick = onSendTestPoint,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Icon(Icons.Default.Send, null)
+                        Spacer(Modifier.width(8.dp))
+                        Text("发送测试点")
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun formatPaceSeconds(paceSecPerKm: Int): String {
+    val min = paceSecPerKm / 60
+    val sec = paceSecPerKm % 60
+    return "${min}'${sec.toString().padStart(2, '0')}\""
 }

@@ -13,10 +13,11 @@ import android.widget.TextView
 import android.widget.Toast
 import com.starlit.vrun.xposed.config.ConfigStore
 import com.starlit.vrun.xposed.config.ModuleConfig
+import org.json.JSONArray
 
 /**
  * 极简设置页：纯代码构建 View，不使用 Compose 与 XML 布局。
- * 可修改模拟开关、配速、闭环开关与路线 JSON。
+ * 单 APK 化后此页不再是主入口（主入口是 app 的地图页），保留仅用于手工编辑配置。
  */
 class SettingsActivity : Activity() {
 
@@ -25,6 +26,7 @@ class SettingsActivity : Activity() {
     private lateinit var paceInput: EditText
     private lateinit var loopSwitch: Switch
     private lateinit var routeInput: EditText
+    private lateinit var routeCountLabel: TextView
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -81,6 +83,12 @@ class SettingsActivity : Activity() {
             ),
         )
 
+        routeCountLabel = TextView(this).apply {
+            setPadding(0, dp(4), 0, 0)
+        }
+        root.addView(routeCountLabel)
+        updateRouteCount()
+
         root.addView(
             Button(this).apply {
                 text = "保存"
@@ -100,6 +108,7 @@ class SettingsActivity : Activity() {
     }
 
     private fun save() {
+        val current = store.read()
         val pace = paceInput.text.toString().toIntOrNull()
             ?.coerceIn(ConfigStore.MIN_PACE, ConfigStore.MAX_PACE)
             ?: ConfigStore.DEFAULT_PACE
@@ -109,9 +118,21 @@ class SettingsActivity : Activity() {
             paceSecPerKm = pace,
             loop = loopSwitch.isChecked,
             routeJson = routeInput.text.toString(),
+            rev = current.rev + 1,
+            paused = current.paused,
         )
         store.write(config)
+        updateRouteCount()
         Toast.makeText(this, "已保存", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun updateRouteCount() {
+        val count = try {
+            JSONArray(routeInput.text.toString()).length()
+        } catch (_: Throwable) {
+            0
+        }
+        routeCountLabel.text = "当前路线点数：$count"
     }
 
     private fun dp(value: Int): Int =

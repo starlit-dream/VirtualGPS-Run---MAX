@@ -1,5 +1,6 @@
 package com.starlit.vrun.xposed.engine
 
+import com.starlit.vrun.xposed.config.LiveConfig
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
@@ -19,10 +20,12 @@ import kotlin.random.Random
  * - 旋转矢量 = 对陀螺积分得到的四元数；加速度计里的重力方向由该四元数旋出，
  *              二者按构造自洽
  * - 步数     = 按配速换算步频（165–180 spm），DETECTOR 输出 1.0，COUNTER 单调累加
+ *
+ * 配置由 [LiveConfig] 实时提供；`paused=true` 时速度与位置冻结，加速度只剩重力 + 噪声，
+ * 不产生步数。
  */
 class MotionSynth(
-    private val routeEngine: RouteEngine,
-    private val paceSecPerKm: Int,
+    private val liveConfig: LiveConfig,
 ) {
     companion object {
         private const val GRAVITY = 9.80665
@@ -63,7 +66,8 @@ class MotionSynth(
     private var lastStepCenterNanos = Long.MIN_VALUE
 
     fun synthesize(elapsedNanos: Long): Frame {
-        val state = routeEngine.stateAt(elapsedNanos)
+        val state = liveConfig.stateAt(elapsedNanos)
+        val paused = liveConfig.isPaused()
 
         val dt = if (lastNanos == null) {
             0.0
@@ -72,6 +76,11 @@ class MotionSynth(
         }
         lastNanos = elapsedNanos
 
+        if (paused) {
+            return synthesizePaused(elapsedNanos, state)
+        }
+
+        val paceSecPerKm = liveConfig.paceSecPerKm()
         val headingRad = Math.toRadians(state.headingDeg)
         val yawRate = if (lastHeadingDeg != null && dt > 0.0) {
             angleDiffRad(headingRad, Math.toRadians(lastHeadingDeg!!)) / dt
@@ -106,7 +115,7 @@ class MotionSynth(
         // 重力方向直接由积分出的四元数旋转得到，保证与旋转矢量自洽。
         val gravityBody = rotateVector(doubleArrayOf(0.0, 0.0, -GRAVITY), conjugate(quat))
 
-        val step = stepState(elapsedNanos)
+        val step = stepState(elapsedNanos, paceSecPerKm)
         val stepImpulse = stepImpulseAt(elapsedNanos)
 
         val accel = FloatArray(3)
@@ -134,14 +143,52 @@ class MotionSynth(
         )
     }
 
-    private fun stepState(elapsedNanos: Long): StepInfo {
+    private fun synthesizePaused(elapsedNanos: Long, state: RouteEngine.RouteState): Frame {
+        // 暂停时冻结导数状态，恢复后不会用暂停前的大间隔计算 dt 产生加速度尖峰。
+        lastHeadingDeg = null
+        lastSpeedMps = null
+
+        val pitch = Math.toRadians(PITCH_DEG)
+        if (!quatInitialized) {
+            quat = fromYawPitch(Math.toRadians(state.headingDeg), pitch)
+            quatInitialized = true
+        }
+        val gravityBody = rotateVector(doubleArrayOf(0.0, 0.0, -GRAVITY), conjugate(quat))
+
+        val accel = FloatArray(3)
+        accel[0] = (gravityBody[0] + gauss(ACCEL_NOISE)).toFloat()
+        accel[1] = (gravityBody[1] + gauss(ACCEL_NOISE)).toFloat()
+        accel[2] = (gravityBody[2] + gauss(ACCEL_NOISE * 0.5)).toFloat()
+
+        val gyro = FloatArray(3)
+        for (i in 0 until 3) {
+            gyro[i] = (GYRO_BIAS[i] + gauss(GYRO_NOISE)).toFloat()
+        }
+
+        val rotationVector = FloatArray(4)
+        for (i in 0 until 4) {
+            rotationVector[i] = quat[i].toFloat()
+        }
+
+        pausedStepState(elapsedNanos)
+        return Frame(
+            elapsedNanos = elapsedNanos,
+            accel = accel,
+            gyro = gyro,
+            rotationVector = rotationVector,
+            stepDetected = false,
+            stepCounter = stepCounter,
+        )
+    }
+
+    private fun stepState(elapsedNanos: Long, paceSecPerKm: Int): StepInfo {
         if (lastStepNanos == Long.MIN_VALUE) {
             lastStepNanos = elapsedNanos
             lastStepCenterNanos = elapsedNanos - (STEP_IMPULSE_SUPPORT_S * 1e9).toLong()
             return StepInfo(false, 0)
         }
 
-        val interval = stepIntervalNanos()
+        val interval = stepIntervalNanos(paceSecPerKm)
         var detected = false
         while (elapsedNanos - lastStepNanos >= interval) {
             lastStepNanos += interval
@@ -152,7 +199,13 @@ class MotionSynth(
         return StepInfo(detected, stepCounter)
     }
 
-    private fun stepIntervalNanos(): Long {
+    private fun pausedStepState(elapsedNanos: Long) {
+        // 暂停时不推进步频相位，恢复后从当前时刻重新计步，避免一次补发大量步数。
+        lastStepNanos = elapsedNanos
+        lastStepCenterNanos = elapsedNanos - (STEP_IMPULSE_SUPPORT_S * 1e9).toLong()
+    }
+
+    private fun stepIntervalNanos(paceSecPerKm: Int): Long {
         val cadence = (180.0 - (paceSecPerKm - 180.0) * 0.10).coerceIn(165.0, 180.0)
         return (60.0 / cadence * 1_000_000_000.0).toLong()
     }

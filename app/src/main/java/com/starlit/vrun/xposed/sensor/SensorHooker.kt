@@ -3,32 +3,30 @@ package com.starlit.vrun.xposed.sensor
 import android.hardware.Sensor
 import android.os.SystemClock
 import android.util.Log
-import com.starlit.vrun.xposed.config.ModuleConfig
+import com.starlit.vrun.xposed.config.LiveConfig
 import com.starlit.vrun.xposed.engine.MotionSynth
-import com.starlit.vrun.xposed.engine.RouteEngine
-import com.starlit.vrun.xposed.engine.RouteJson
 import io.github.libxposed.api.XposedModule
 import java.lang.reflect.Method
 
 /**
  * hook SystemSensorManager$SensorEventQueue.dispatchSensorEvent(int, float[], int, long)。
- * 在 before 阶段按 handle 对应的 sensor type 覆写 values，并把事件时间戳替换为
- * 严格递增的 SystemClock.elapsedRealtimeNanos()。
+ * 在 before 阶段按 handle 对应的 sensor type 覆写 values；传给目标应用的 timestamp
+ * 保持原 args[3] 不变，合成值则用 SystemClock.elapsedRealtimeNanos() 推进。
+ *
+ * 配置由 [LiveConfig] 实时提供；`enabled=false` 时走原方法。
  */
 class SensorHooker(
     private val module: XposedModule,
-    config: ModuleConfig,
+    private val liveConfig: LiveConfig,
 ) {
     companion object {
         private const val TAG = "VgpsXposedSensor"
         private const val QUEUE_CLASS = "android.hardware.SystemSensorManager\$SensorEventQueue"
     }
 
-    private val routeEngine = RouteEngine(RouteJson.parse(config.routeJson), config.loop, config.paceSecPerKm)
-    private val motionSynth = MotionSynth(routeEngine, config.paceSecPerKm)
+    private val motionSynth = MotionSynth(liveConfig)
 
     private var sensorTypeMap: SensorTypeMap? = null
-    private var lastTimestampNanos = Long.MIN_VALUE
 
     fun install() {
         val queueClass = try {
@@ -45,6 +43,8 @@ class SensorHooker(
         }
 
         module.hook(method).intercept { chain ->
+            if (!liveConfig.isEnabled()) return@intercept chain.proceed()
+
             val args = chain.args
             if (args.size < 4) return@intercept chain.proceed()
 
@@ -56,9 +56,9 @@ class SensorHooker(
             if (type !in SensorTypeMap.COVERED_TYPES) return@intercept chain.proceed()
 
             val values = args[1] as? FloatArray ?: return@intercept chain.proceed()
-            // 传感器事件时间戳本身就是单调的（HAL 保证），沿用它做时间基准，
-            // 不要改写成 elapsedRealtimeNanos()：目标应用常用它跟 System.nanoTime 做校正。
-            val now = args[3] as? Long ?: monotonicNow()
+            // 合成值用 elapsedRealtimeNanos() 推进，与 LiveConfig/RouteEngine 共用同一时间基；
+            // 传给目标应用的 timestamp 仍是原 args[3]，这里不改写事件时间戳。
+            val now = SystemClock.elapsedRealtimeNanos()
             val frame = motionSynth.synthesize(now)
 
             when (type) {
@@ -78,15 +78,6 @@ class SensorHooker(
 
             chain.proceed(args.toTypedArray())
         }
-    }
-
-    private fun monotonicNow(): Long {
-        var now = SystemClock.elapsedRealtimeNanos()
-        if (now <= lastTimestampNanos) {
-            now = lastTimestampNanos + 1
-        }
-        lastTimestampNanos = now
-        return now
     }
 
     private fun copyInto(dst: FloatArray, src: FloatArray) {

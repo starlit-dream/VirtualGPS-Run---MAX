@@ -7,9 +7,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
-import com.starlit.vrun.xposed.config.ModuleConfig
-import com.starlit.vrun.xposed.engine.RouteEngine
-import com.starlit.vrun.xposed.engine.RouteJson
+import com.starlit.vrun.xposed.config.LiveConfig
 import io.github.libxposed.api.XposedModule
 import java.lang.reflect.Method
 import java.util.concurrent.Executor
@@ -22,18 +20,19 @@ import java.util.function.Consumer
  * - requestLocationUpdates 全部重载：拦截注册，改由 [LocationFeeder] 周期性回调合成
  *   Location；PendingIntent 重载只阻断真实注册（无法安全注入 location extra，见文档）。
  * - isProviderEnabled：gps/network/fused 恒返回 true。
+ *
+ * 配置由 [LiveConfig] 实时提供；`enabled=false` 时所有 hook 走原方法。
  */
 class LocationHooker(
     private val module: XposedModule,
-    config: ModuleConfig,
+    private val liveConfig: LiveConfig,
 ) {
     companion object {
         private const val TAG = "VgpsXposedLocation"
         private const val FEED_INTERVAL_MS = 1000L
     }
 
-    private val routeEngine = RouteEngine(RouteJson.parse(config.routeJson), config.loop, config.paceSecPerKm)
-    private val locationFactory = LocationFactory(routeEngine)
+    private val locationFactory = LocationFactory(liveConfig)
     private val feeders = mutableListOf<LocationFeeder>()
 
     fun install() {
@@ -47,6 +46,7 @@ class LocationHooker(
     private fun hookGetLastKnown(clazz: Class<*>) {
         val method = findMethod(clazz, "getLastKnownLocation") ?: return
         module.hook(method).intercept { chain ->
+            if (!liveConfig.isEnabled()) return@intercept chain.proceed()
             val provider = chain.args.firstOrNull() as? String ?: LocationManager.GPS_PROVIDER
             locationFactory.mockLocation(provider, SystemClock.elapsedRealtimeNanos())
         }
@@ -59,6 +59,7 @@ class LocationHooker(
             val types = method.parameterTypes
             if (types.isEmpty() || types[0] != String::class.java) continue
             module.hook(method).intercept { chain ->
+                if (!liveConfig.isEnabled()) return@intercept chain.proceed()
                 val provider = chain.args.firstOrNull() as? String ?: LocationManager.GPS_PROVIDER
                 val consumer = chain.args.lastOrNull() as? Consumer<Location>
                 val loc = locationFactory.mockLocation(provider, SystemClock.elapsedRealtimeNanos())
@@ -73,6 +74,7 @@ class LocationHooker(
         for (method in clazz.methods) {
             if (method.name != "requestLocationUpdates") continue
             module.hook(method).intercept { chain ->
+                if (!liveConfig.isEnabled()) return@intercept chain.proceed()
                 val args = chain.args
                 val provider = extractProvider(args)
                 val listener = args.firstOrNull { it is LocationListener } as? LocationListener
@@ -97,6 +99,7 @@ class LocationHooker(
     private fun hookIsProviderEnabled(clazz: Class<*>) {
         val method = findMethod(clazz, "isProviderEnabled") ?: return
         module.hook(method).intercept { chain ->
+            if (!liveConfig.isEnabled()) return@intercept chain.proceed()
             val provider = chain.args.firstOrNull() as? String
             if (
                 provider == LocationManager.GPS_PROVIDER ||

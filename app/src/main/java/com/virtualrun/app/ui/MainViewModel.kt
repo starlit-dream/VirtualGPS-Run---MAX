@@ -1,23 +1,36 @@
 package com.virtualrun.app.ui
 
+import android.app.Application
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.util.Log
 import androidx.core.content.ContextCompat
-import androidx.lifecycle.ViewModel
+import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.google.android.gms.maps.model.LatLng
+import com.starlit.vrun.xposed.config.ConfigStore
 import com.virtualrun.app.algorithm.TrajectoryUtils
 import com.virtualrun.app.model.Route
 import com.virtualrun.app.service.MockLocationService
+import com.virtualrun.app.xposed.XposedConfigWriter
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import org.json.JSONArray
+import org.json.JSONObject
+import kotlin.math.roundToInt
 
-class MainViewModel : ViewModel() {
+data class XposedStatus(
+    val enabled: Boolean = false,
+    val rev: Int = 0,
+    val paceSecPerKm: Int = ConfigStore.DEFAULT_PACE,
+    val routePointCount: Int = 0,
+)
+
+class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _routePoints = MutableStateFlow<List<LatLng>>(emptyList())
     val routePoints: StateFlow<List<LatLng>> = _routePoints.asStateFlow()
 
@@ -41,6 +54,21 @@ class MainViewModel : ViewModel() {
 
     private val _speed = MutableStateFlow(0f)
     val speed: StateFlow<Float> = _speed.asStateFlow()
+
+    private val _xposedStatus = MutableStateFlow(XposedStatus())
+    val xposedStatus: StateFlow<XposedStatus> = _xposedStatus.asStateFlow()
+
+    private val xposedWriter by lazy { XposedConfigWriter(getApplication<Application>()) }
+
+    init {
+        val config = xposedWriter.read()
+        _xposedStatus.value = XposedStatus(
+            enabled = config.enabled,
+            rev = config.rev,
+            paceSecPerKm = config.paceSecPerKm,
+            routePointCount = countRoutePoints(config.routeJson),
+        )
+    }
 
     private val stateReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -118,6 +146,7 @@ class MainViewModel : ViewModel() {
                 if (TrajectoryUtils.calculateDistance(last, start) > 5f) {
                     _routePoints.value = currentPoints + start
                     _isLoopMode.value = true
+                    syncXposed(loop = true, routeJson = buildRouteJson(_routePoints.value))
                     return
                 }
             }
@@ -125,6 +154,7 @@ class MainViewModel : ViewModel() {
 
         _routePoints.value = currentPoints + latLng
         _isLoopMode.value = false
+        syncXposed(loop = false, routeJson = buildRouteJson(_routePoints.value))
     }
 
     /**
@@ -139,6 +169,7 @@ class MainViewModel : ViewModel() {
         if (TrajectoryUtils.calculateDistance(last, start) > 1f) {
             _routePoints.value = currentPoints + start
             _isLoopMode.value = true
+            syncXposed(loop = true, routeJson = buildRouteJson(_routePoints.value))
             Log.d("MainViewModel", "路线已闭环，进入循环模式")
         }
     }
@@ -150,10 +181,12 @@ class MainViewModel : ViewModel() {
         _isLoopMode.value = false
         _currentLocation.value = null
         _speed.value = 0f
+        syncXposed(loop = false, routeJson = "")
     }
 
     fun setBasePace(pace: Float, context: Context? = null) {
         _basePace.value = pace
+        syncXposed(paceSecPerKm = (pace * 60f).roundToInt().coerceIn(ConfigStore.MIN_PACE, ConfigStore.MAX_PACE))
         Log.d("MainViewModel", "配速调整为: $pace 分/km")
         // 如果正在运行，实时更新服务中的配速
         if (_isRunning.value && context != null) {
@@ -170,8 +203,34 @@ class MainViewModel : ViewModel() {
         }
     }
 
+    fun setXposedEnabled(enabled: Boolean) {
+        syncXposed(enabled = enabled)
+    }
+
+    /**
+     * 把一个明显的位置（路线起点往北 100 米）写进配置，用于确认目标应用是否跟随。
+     */
+    fun sendXposedTestPoint() {
+        val start = _routePoints.value.firstOrNull()
+            ?: _currentLocation.value
+            ?: LatLng(39.9042, 116.4074)
+        val testPoint = LatLng(start.latitude + 0.0009, start.longitude)
+        syncXposed(
+            routeJson = buildRouteJson(listOf(start, testPoint)),
+            loop = false,
+            paused = false,
+        )
+    }
+
     fun startRunning(context: Context) {
         if (_routePoints.value.size < 2) return
+
+        syncXposed(
+            paused = false,
+            paceSecPerKm = (_basePace.value * 60f).roundToInt().coerceIn(ConfigStore.MIN_PACE, ConfigStore.MAX_PACE),
+            loop = _isLoopMode.value,
+            routeJson = buildRouteJson(_routePoints.value),
+        )
 
         try {
             val serviceIntent = Intent(context, MockLocationService::class.java).apply {
@@ -196,6 +255,7 @@ class MainViewModel : ViewModel() {
         if (!_isRunning.value) return
         _isRunning.value = false
         _speed.value = 0f
+        syncXposed(paused = true)
         try {
             val serviceIntent = Intent(context, MockLocationService::class.java).apply {
                 action = MockLocationService.ACTION_STOP_MOCK
@@ -214,5 +274,49 @@ class MainViewModel : ViewModel() {
     fun getCurrentRouteDuration(): Long {
         val distance = getCurrentRouteDistance()
         return TrajectoryUtils.calculateDuration(distance, _basePace.value)
+    }
+
+    private fun syncXposed(
+        enabled: Boolean? = null,
+        paceSecPerKm: Int? = null,
+        loop: Boolean? = null,
+        routeJson: String? = null,
+        paused: Boolean? = null,
+    ) {
+        val next = xposedWriter.write(
+            enabled = enabled,
+            paceSecPerKm = paceSecPerKm,
+            loop = loop,
+            routeJson = routeJson,
+            paused = paused,
+        )
+        _xposedStatus.value = XposedStatus(
+            enabled = next.enabled,
+            rev = next.rev,
+            paceSecPerKm = next.paceSecPerKm,
+            routePointCount = countRoutePoints(next.routeJson),
+        )
+    }
+
+    private fun buildRouteJson(points: List<LatLng>): String {
+        if (points.isEmpty()) return ""
+        val arr = JSONArray()
+        points.forEach { point ->
+            arr.put(
+                JSONObject()
+                    .put("lat", point.latitude)
+                    .put("lng", point.longitude),
+            )
+        }
+        return arr.toString()
+    }
+
+    private fun countRoutePoints(routeJson: String): Int {
+        if (routeJson.isBlank()) return 0
+        return try {
+            JSONArray(routeJson).length()
+        } catch (_: Throwable) {
+            0
+        }
     }
 }

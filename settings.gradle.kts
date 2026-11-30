@@ -15,4 +15,3 @@ dependencyResolutionManagement {
 
 rootProject.name = "VirtualRun"
 include(":app")
-include(":xposed")
