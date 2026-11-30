@@ -65,8 +65,8 @@ class ConfigStore(private val prefs: SharedPreferences) {
         val originLng = config.originLng
         if (originLat != null && originLng != null) {
             editor
-                .putLong(ConfigKeys.ORIGIN_LAT, Double.doubleToRawLongBits(originLat))
-                .putLong(ConfigKeys.ORIGIN_LNG, Double.doubleToRawLongBits(originLng))
+                .putLong(ConfigKeys.ORIGIN_LAT, originLat.toRawBits())
+                .putLong(ConfigKeys.ORIGIN_LNG, originLng.toRawBits())
         } else {
             editor
                 .remove(ConfigKeys.ORIGIN_LAT)
@@ -75,11 +75,11 @@ class ConfigStore(private val prefs: SharedPreferences) {
         editor.commit()
     }
 
-    /** 读回用 [Double.doubleToRawLongBits] 写入的起点；未设置（0L / NaN）返回 null。 */
+    /** 读回用 [Double.toRawBits] 写入的起点；未设置（0L / NaN）返回 null。 */
     private fun readOrigin(key: String): Double? {
         val bits = prefs.getLong(key, 0L)
         if (bits == 0L) return null
-        val value = Double.longBitsToDouble(bits)
+        val value = Double.fromBits(bits)
         return if (value.isNaN()) null else value
     }
 
