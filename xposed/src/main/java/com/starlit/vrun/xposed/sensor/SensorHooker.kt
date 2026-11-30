@@ -56,8 +56,9 @@ class SensorHooker(
             if (type !in SensorTypeMap.COVERED_TYPES) return@intercept chain.proceed()
 
             val values = args[1] as? FloatArray ?: return@intercept chain.proceed()
-
-            val now = monotonicNow()
+            // 传感器事件时间戳本身就是单调的（HAL 保证），沿用它做时间基准，
+            // 不要改写成 elapsedRealtimeNanos()：目标应用常用它跟 System.nanoTime 做校正。
+            val now = args[3] as? Long ?: monotonicNow()
             val frame = motionSynth.synthesize(now)
 
             when (type) {
@@ -65,16 +66,17 @@ class SensorHooker(
                 Sensor.TYPE_GYROSCOPE -> copyInto(values, frame.gyro)
                 Sensor.TYPE_ROTATION_VECTOR -> copyInto(values, frame.rotationVector)
                 Sensor.TYPE_STEP_DETECTOR -> {
-                    if (values.isNotEmpty()) values[0] = if (frame.stepDetected) 1f else 0f
+                    // 硬件只在真的走了一步时才回调；没到步就丢掉这条事件，
+                    // 写成 0 等于告诉应用"检测器存在但永远不触发"，更反常。
+                    if (!frame.stepDetected) return@intercept null
+                    if (values.isNotEmpty()) values[0] = 1f
                 }
                 Sensor.TYPE_STEP_COUNTER -> {
                     if (values.isNotEmpty()) values[0] = frame.stepCounter.toFloat()
                 }
             }
 
-            val newArgs = args.toTypedArray()
-            newArgs[3] = now
-            chain.proceed(newArgs)
+            chain.proceed(args[0], args[1], args[2], args[3])
         }
     }
 
