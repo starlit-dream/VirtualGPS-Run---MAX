@@ -15,6 +15,9 @@ import com.virtualrun.app.algorithm.TrajectoryUtils
 import com.virtualrun.app.model.Route
 import com.virtualrun.app.service.MockLocationService
 import com.virtualrun.app.xposed.XposedConfigWriter
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -59,6 +62,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val xposedStatus: StateFlow<XposedStatus> = _xposedStatus.asStateFlow()
 
     private val xposedWriter by lazy { XposedConfigWriter(getApplication<Application>()) }
+
+    /** Xposed 模式下的界面进度协程。不走前台服务，也就不需要模拟位置权限。 */
+    private var uiTickerJob: Job? = null
 
     init {
         val config = xposedWriter.read()
@@ -232,6 +238,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             routeJson = buildRouteJson(_routePoints.value),
         )
 
+        // 注入模式：位置由目标进程里的 hook 产生，不经过系统 Mock Location，
+        // 因此既不需要「选择模拟位置信息应用」，也不需要前台服务。
+        if (_xposedStatus.value.enabled) {
+            _progress.value = 0f
+            _speed.value = 0f
+            _lapCount.value = 0
+            _isRunning.value = true
+            startUiTicker()
+            return
+        }
+
         try {
             val serviceIntent = Intent(context, MockLocationService::class.java).apply {
                 action = MockLocationService.ACTION_START_MOCK
@@ -256,6 +273,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _isRunning.value = false
         _speed.value = 0f
         syncXposed(paused = true)
+
+        if (_xposedStatus.value.enabled) {
+            uiTickerJob?.cancel()
+            uiTickerJob = null
+            return
+        }
         try {
             val serviceIntent = Intent(context, MockLocationService::class.java).apply {
                 action = MockLocationService.ACTION_STOP_MOCK
@@ -265,6 +288,66 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             Log.e("MainViewModel", "Error stopping service", e)
             context.stopService(Intent(context, MockLocationService::class.java))
         }
+    }
+
+    /**
+     * 注入模式下的界面刷新：按路线总长和配速推一个近似进度，
+     * 位置沿折线按进度插值，纯 UI 用，不影响注入给目标应用的数据。
+     */
+    private fun startUiTicker() {
+        uiTickerJob?.cancel()
+        val points = _routePoints.value
+        val totalDistance = getCurrentRouteDistance().coerceAtLeast(1f)
+        val speedMps = 1000f / (_basePace.value.coerceAtLeast(0.1f) * 60f)
+        val durationMs = (totalDistance / speedMps * 1000f).coerceAtLeast(1000f)
+        val startedAt = System.currentTimeMillis()
+        val loop = _isLoopMode.value
+        _speed.value = speedMps
+
+        uiTickerJob = viewModelScope.launch {
+            while (isActive && _isRunning.value) {
+                val elapsedMs = (System.currentTimeMillis() - startedAt).toFloat()
+                val raw = elapsedMs / durationMs
+                val frac = if (loop) raw % 1f else raw.coerceIn(0f, 1f)
+                _progress.value = frac
+                _speed.value = speedMps
+                _lapCount.value = if (loop) raw.toInt() else 0
+                _currentLocation.value = interpolateAlong(points, frac)
+                if (!loop && raw >= 1f) {
+                    _isRunning.value = false
+                    syncXposed(paused = true)
+                    break
+                }
+                delay(500)
+            }
+        }
+    }
+
+    private fun interpolateAlong(points: List<LatLng>, fraction: Float): LatLng? {
+        if (points.size < 2) return points.firstOrNull()
+        val segments = ArrayList<Float>(points.size - 1)
+        var total = 0f
+        for (i in 1 until points.size) {
+            val d = TrajectoryUtils.calculateDistance(points[i - 1], points[i])
+            segments.add(d)
+            total += d
+        }
+        if (total <= 0f) return points.first()
+        var remaining = total * fraction.coerceIn(0f, 1f)
+        for (i in 0 until segments.size) {
+            val seg = segments[i]
+            if (remaining <= seg || i == segments.size - 1) {
+                val t = if (seg <= 0f) 0f else (remaining / seg).coerceIn(0f, 1f)
+                val a = points[i]
+                val b = points[i + 1]
+                return LatLng(
+                    a.latitude + (b.latitude - a.latitude) * t,
+                    a.longitude + (b.longitude - a.longitude) * t,
+                )
+            }
+            remaining -= seg
+        }
+        return points.last()
     }
 
     fun getCurrentRouteDistance(): Float {

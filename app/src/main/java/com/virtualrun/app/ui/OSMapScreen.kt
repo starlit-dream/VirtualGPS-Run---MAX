@@ -635,7 +635,7 @@ fun OSMapScreen(viewModel: MainViewModel) {
                         if (isRunning) {
                             viewModel.stopRunning(context)
                         } else if (routePoints.size >= 2) {
-                            if (!MockLocationService.isMockEnabled(context)) {
+                            if (!xposedStatus.enabled && !MockLocationService.isMockEnabled(context)) {
                                 uiError = RunUiError(
                                     "请先在开发者选项中「选择模拟位置信息应用」为本应用",
                                     RunUiErrorAction.DEVELOPER_SETTINGS
@@ -761,9 +761,16 @@ private fun XposedInjectionCard(
                     )
                     Spacer(Modifier.height(4.dp))
                     Text(
-                        "改动会实时生效，目标应用需重启一次加载 hook",
+                        "改写会实时生效，目标应用需重启一次加载 hook",
                         fontSize = 11.sp,
                         color = Color.Gray,
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        if (status.enabled) "当前是注入模式：不需要选择模拟位置信息应用"
+                        else "关闭时走系统 Mock Location，需要在开发者选项里指定本应用",
+                        fontSize = 11.sp,
+                        color = if (status.enabled) RunGreen else Color.Gray,
                     )
                     Spacer(Modifier.height(8.dp))
                     Button(
