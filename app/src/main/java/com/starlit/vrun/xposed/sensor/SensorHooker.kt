@@ -59,6 +59,7 @@ class SensorHooker(
             // 合成值用 elapsedRealtimeNanos() 推进，与 LiveConfig/RouteEngine 共用同一时间基；
             // 传给目标应用的 timestamp 仍是原 args[3]，这里不改写事件时间戳。
             val now = SystemClock.elapsedRealtimeNanos()
+            Diagnostics.hit("sensor:${type}")
             val frame = motionSynth.synthesize(now)
 
             when (type) {

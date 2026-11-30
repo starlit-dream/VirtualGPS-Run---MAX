@@ -7,6 +7,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
+import com.starlit.vrun.xposed.Diagnostics
 import com.starlit.vrun.xposed.config.LiveConfig
 import io.github.libxposed.api.XposedModule
 import java.lang.reflect.Method
@@ -47,6 +48,7 @@ class LocationHooker(
         val method = findMethod(clazz, "getLastKnownLocation") ?: return
         module.hook(method).intercept { chain ->
             if (!liveConfig.isEnabled()) return@intercept chain.proceed()
+            Diagnostics.hit("getLastKnownLocation")
             val provider = chain.args.firstOrNull() as? String ?: LocationManager.GPS_PROVIDER
             locationFactory.mockLocation(provider, SystemClock.elapsedRealtimeNanos())
         }
@@ -82,6 +84,7 @@ class LocationHooker(
                 val looper = args.firstOrNull { it is Looper } as? Looper
 
                 if (listener != null) {
+                    Diagnostics.hit("requestLocationUpdates")
                     try {
                         val feeder = LocationFeeder(provider, listener, executor, looper)
                         feeders += feeder
@@ -159,6 +162,7 @@ class LocationHooker(
         override fun run() {
             if (stopped) return
             try {
+                Diagnostics.hit("feed:$provider")
                 val loc = locationFactory.mockLocation(provider, SystemClock.elapsedRealtimeNanos())
                 if (executor != null) {
                     executor.execute { listener.onLocationChanged(loc) }

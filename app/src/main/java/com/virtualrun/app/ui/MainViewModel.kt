@@ -12,6 +12,7 @@ import androidx.lifecycle.viewModelScope
 import com.google.android.gms.maps.model.LatLng
 import com.starlit.vrun.xposed.config.ConfigStore
 import com.virtualrun.app.algorithm.TrajectoryUtils
+import com.virtualrun.app.map.CoordinateConverter
 import com.virtualrun.app.model.Route
 import com.virtualrun.app.service.MockLocationService
 import com.virtualrun.app.xposed.XposedConfigWriter
@@ -385,10 +386,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (points.isEmpty()) return ""
         val arr = JSONArray()
         points.forEach { point ->
+            // 地图点击点是 GCJ-02（高德瓦片坐标系），注入给系统的必须是 WGS-84，
+            // 否则目标应用显示出来会整体偏几百米。
+            val (lat, lng) = CoordinateConverter.gcj02ToWgs84(point.latitude, point.longitude)
             arr.put(
                 JSONObject()
-                    .put("lat", point.latitude)
-                    .put("lng", point.longitude),
+                    .put("lat", lat)
+                    .put("lng", lng),
             )
         }
         return arr.toString()
