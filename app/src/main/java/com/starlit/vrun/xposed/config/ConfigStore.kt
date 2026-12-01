@@ -103,7 +103,7 @@ class ConfigStore(private val prefs: SharedPreferences) {
             val appCtx = context.applicationContext
             return try {
                 appCtx.getSharedPreferences(ConfigKeys.PREFS, Context.MODE_WORLD_READABLE)
-            } catch (_: SecurityException) {
+            } catch (_: Throwable) {
                 appCtx.getSharedPreferences(ConfigKeys.PREFS, Context.MODE_PRIVATE)
             }
         }
