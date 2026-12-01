@@ -16,11 +16,12 @@ import kotlin.random.Random
  * （由调用方传入 SystemClock.elapsedRealtimeNanos()）。
  *
  * - 重力矢量   = 由旋转矢量四元数旋出的机体系重力分量
- * - 线性加速度 = 机体系前向/侧向加速度 + 每步一次高斯冲击 + 噪声
+ * - 线性加速度 = 机体系前向/侧向加速度 + 随步频浮动的每步高斯冲击 + 噪声
  * - 加速度计   = 重力矢量 + 线性加速度（按构造与 GRAVITY / LINEAR_ACCELERATION 自洽）
- * - 陀螺仪     = 偏航角速度 + 零偏 + 噪声
+ * - 陀螺仪     = 偏航角速度 + 摆臂微幅俯仰/横滚角速度 + 零偏 + 噪声
  * - 旋转矢量   = 对陀螺积分得到的四元数（同步覆盖 ROTATION_VECTOR / GAME_ROTATION_VECTOR）
- * - 步数       = 按配速换算步频（165–180 spm），DETECTOR 与 COUNTER 独立消费
+ * - 步数       = 随实时速度联动并带自然步频浮动（慢周期漂移 + 步间微小随机抖动），
+ *                DETECTOR 与 COUNTER 独立消费
  *
  * 线程安全：多路传感器与步数定时器可能并发调用，内部统一加锁并对 5ms 内的连续采样复用
  * 同一帧运动学状态，避免极小 dt 引发导数尖峰。
@@ -57,6 +58,8 @@ class MotionSynth(
     )
 
     private val random = Random.Default
+    private val cadencePhase1 = random.nextDouble(0.0, 2.0 * PI)
+    private val cadencePhase2 = random.nextDouble(0.0, 2.0 * PI)
 
     private var lastNanos: Long? = null
     private var lastFrame: Frame? = null
@@ -69,7 +72,9 @@ class MotionSynth(
     private var stepCounter = 0
     private var pendingStepDetections = 0
     private var lastStepNanos = Long.MIN_VALUE
+    private var nextStepIntervalNanos = 0L
     private var lastStepCenterNanos = Long.MIN_VALUE
+    private var currentImpulseAmp = STEP_IMPULSE_AMP
 
     @Synchronized
     fun synthesize(elapsedNanos: Long): Frame {
@@ -78,7 +83,7 @@ class MotionSynth(
         val holding = !liveConfig.hasRoute()
 
         if (!paused && !holding) {
-            advanceSteps(elapsedNanos, liveConfig.paceSecPerKm())
+            advanceSteps(elapsedNanos, liveConfig.paceSecPerKm(), state.speedMps)
         }
 
         val cached = lastFrame
@@ -121,10 +126,13 @@ class MotionSynth(
         val lateralAccel = state.speedMps * yawRate
 
         val pitch = Math.toRadians(PITCH_DEG)
-        // 假设手机竖直握持、机身绕自身 z 轴随偏航转动，带一个恒定小俯仰角。
+        // 叠加与步频联动的轻微摆臂俯仰/横滚角速度，避免直道跑步时陀螺仪几乎是一条直线。
+        val stepPhase = currentStepPhase(elapsedNanos)
+        val armSwingPitchRate = 0.22 * cos(stepPhase)
+        val armSwingRollRate = 0.12 * sin(stepPhase * 0.5)
         val omegaBody = doubleArrayOf(
-            -yawRate * sin(pitch),
-            0.0,
+            -yawRate * sin(pitch) + armSwingRollRate,
+            armSwingPitchRate,
             yawRate * cos(pitch),
         )
 
@@ -142,8 +150,8 @@ class MotionSynth(
         val gravity = FloatArray(3) { i -> gravityBody[i].toFloat() }
         val linearAccel = floatArrayOf(
             (forwardAccel + stepImpulse + gauss(ACCEL_NOISE)).toFloat(),
-            (lateralAccel + gauss(ACCEL_NOISE)).toFloat(),
-            gauss(ACCEL_NOISE * 0.5).toFloat(),
+            (lateralAccel + 0.35 * sin(stepPhase * 0.5) + gauss(ACCEL_NOISE)).toFloat(),
+            (0.25 * stepImpulse + gauss(ACCEL_NOISE * 0.5)).toFloat(),
         )
         val accel = floatArrayOf(
             gravity[0] + linearAccel[0],
@@ -184,7 +192,8 @@ class MotionSynth(
             pausedStepState(elapsedNanos)
             return false
         }
-        advanceSteps(elapsedNanos, liveConfig.paceSecPerKm())
+        val state = liveConfig.stateAt(elapsedNanos)
+        advanceSteps(elapsedNanos, liveConfig.paceSecPerKm(), state.speedMps)
         if (pendingStepDetections > 0) {
             pendingStepDetections--
             return true
@@ -200,7 +209,8 @@ class MotionSynth(
             pausedStepState(elapsedNanos)
             return stepCounter
         }
-        advanceSteps(elapsedNanos, liveConfig.paceSecPerKm())
+        val state = liveConfig.stateAt(elapsedNanos)
+        advanceSteps(elapsedNanos, liveConfig.paceSecPerKm(), state.speedMps)
         return stepCounter
     }
 
@@ -250,42 +260,77 @@ class MotionSynth(
         )
     }
 
-    private fun advanceSteps(elapsedNanos: Long, paceSecPerKm: Int) {
+    private fun advanceSteps(elapsedNanos: Long, paceSecPerKm: Int, speedMps: Double) {
         if (lastStepNanos == Long.MIN_VALUE) {
             lastStepNanos = elapsedNanos
+            nextStepIntervalNanos = sampleStepIntervalNanos(elapsedNanos, paceSecPerKm, speedMps)
             lastStepCenterNanos = elapsedNanos - (STEP_IMPULSE_SUPPORT_S * 1e9).toLong()
             return
         }
+        if (nextStepIntervalNanos <= 0L) {
+            nextStepIntervalNanos = sampleStepIntervalNanos(elapsedNanos, paceSecPerKm, speedMps)
+        }
 
-        val interval = stepIntervalNanos(paceSecPerKm)
-        while (elapsedNanos - lastStepNanos >= interval) {
-            lastStepNanos += interval
+        while (elapsedNanos - lastStepNanos >= nextStepIntervalNanos) {
+            lastStepNanos += nextStepIntervalNanos
             lastStepCenterNanos = lastStepNanos
+            // 每步落地冲击幅度带轻微浮动，贴近左右脚发力差异。
+            currentImpulseAmp = STEP_IMPULSE_AMP * (0.88 + random.nextDouble() * 0.24)
             stepCounter++
-            // 上限保护，避免长时间无监听者时堆积过多待发步数。
             if (pendingStepDetections < 4) {
                 pendingStepDetections++
             }
+            nextStepIntervalNanos = sampleStepIntervalNanos(lastStepNanos, paceSecPerKm, speedMps)
         }
     }
 
     private fun pausedStepState(elapsedNanos: Long) {
         // 暂停时不推进步频相位，恢复后从当前时刻重新计步，避免一次补发大量步数。
         lastStepNanos = elapsedNanos
+        nextStepIntervalNanos = 0L
         lastStepCenterNanos = elapsedNanos - (STEP_IMPULSE_SUPPORT_S * 1e9).toLong()
         pendingStepDetections = 0
     }
 
-    private fun stepIntervalNanos(paceSecPerKm: Int): Long {
-        val cadence = (180.0 - (paceSecPerKm - 180.0) * 0.10).coerceIn(165.0, 180.0)
-        return (60.0 / cadence * 1_000_000_000.0).toLong()
+    /**
+     * 自然步频浮动模型：
+     * - 基础步频由目标配速决定（约 165–182 spm）；
+     * - 随当前实时速度（含起跑加速、弯道降速与配速浮动）按比例微调；
+     * - 叠加慢周期生理漂移（~23s / ~67s，约 ±4.5 spm）与单步随机抖动（±2.5%）。
+     */
+    private fun sampleStepIntervalNanos(
+        elapsedNanos: Long,
+        paceSecPerKm: Int,
+        speedMps: Double,
+    ): Long {
+        val basePaceSpeed = 1000.0 / paceSecPerKm.coerceIn(120, 900)
+        val baseCadence = (182.0 - (paceSecPerKm - 180.0) * 0.10).coerceIn(162.0, 184.0)
+        val speedRatio = if (basePaceSpeed > 0.1 && speedMps > 0.1) {
+            (speedMps / basePaceSpeed).coerceIn(0.65, 1.25)
+        } else {
+            1.0
+        }
+        val tSec = elapsedNanos / 1e9
+        val slowDriftSpm = 3.0 * sin(2.0 * PI * tSec / 23.0 + cadencePhase1) +
+            1.8 * sin(2.0 * PI * tSec / 67.0 + cadencePhase2)
+        // 速度变化一半体现在步频、一半体现在步幅，符合真实跑步生物力学。
+        val cadenceSpm = (baseCadence * (0.5 + 0.5 * speedRatio) + slowDriftSpm)
+            .coerceIn(150.0, 195.0)
+        val stepJitter = (1.0 + gauss(0.015)).coerceIn(0.95, 1.05)
+        return (60.0 / cadenceSpm * stepJitter * 1_000_000_000.0).toLong()
+    }
+
+    private fun currentStepPhase(elapsedNanos: Long): Double {
+        if (lastStepNanos == Long.MIN_VALUE || nextStepIntervalNanos <= 0L) return 0.0
+        val frac = ((elapsedNanos - lastStepNanos).toDouble() / nextStepIntervalNanos).coerceIn(0.0, 1.0)
+        return 2.0 * PI * frac
     }
 
     private fun stepImpulseAt(elapsedNanos: Long): Double {
         if (lastStepCenterNanos == Long.MIN_VALUE) return 0.0
         val dt = (elapsedNanos - lastStepCenterNanos) / 1e9
         if (abs(dt) > STEP_IMPULSE_SUPPORT_S) return 0.0
-        return STEP_IMPULSE_AMP * exp(-0.5 * (dt / STEP_IMPULSE_SIGMA_S).pow(2))
+        return currentImpulseAmp * exp(-0.5 * (dt / STEP_IMPULSE_SIGMA_S).pow(2))
     }
 
     private fun fromYawPitch(yaw: Double, pitch: Double): DoubleArray {
