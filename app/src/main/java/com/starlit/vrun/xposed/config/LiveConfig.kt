@@ -7,6 +7,8 @@ import com.starlit.vrun.xposed.Diagnostics
 import com.starlit.vrun.xposed.engine.GeoPoint
 import com.starlit.vrun.xposed.engine.RouteEngine
 import com.starlit.vrun.xposed.engine.RouteJson
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * 前端 App 与 hook 进程之间的实时配置通道。
@@ -14,17 +16,13 @@ import com.starlit.vrun.xposed.engine.RouteJson
  * 读配置有两条通道（见 [ConfigSource]）：
  *
  * 1. [ProviderSource]：直接 `ContentResolver.call` 前端 App 的
- *    `com.virtualrun.app.xposedcfg.ConfigProvider`，每次拿到的都是调用时刻的实时快照，
- *    不依赖 libxposed remote prefs 是否只是装载时的旧值；
+ *    `com.virtualrun.app.xposedcfg.ConfigProvider`，每次拿到的都是调用时刻的实时快照；
  * 2. [PrefsSource]：`getRemotePreferences("vrun_xposed")`，作为兜底。
  *
- * 节流语义：
+ * 异步非阻塞刷新：
  *
- * - 每 500ms 最多检查一次配置（[stateAt] 是 1Hz，正常就是每 500ms 一次）；
- * - provider 通道的 Binder 往返限制为最多每 1s 一次（[PROVIDER_CALL_INTERVAL_NANOS]），
- *   额度没到的那一轮直接跳过，不去读 prefs；
- * - provider 抛异常 / 返回 null（Unknown URL、SecurityException、拿不到 Context 等）
- *   时降级到 prefs，降级日志**只打一次**，之后每 10s 静默重试，恢复了自动切回；
+ * - 运行期 [refresh] 将跨进程 Binder 调用投递到独立守护线程异步执行，绝不阻塞目标 App 的
+ *   定位或传感器回调线程；即使前端 App 被系统短暂冻结，目标 App 仍按内存中的路线引擎平滑推进；
  * - 只有 rev 或字段真正变化时才更新引擎：若路线和闭环模式未变（例如运行中调配速或暂停/恢复），
  *   则保留当前已跑距离无缝续跑，避免被瞬间拉回起点。
  */
@@ -44,6 +42,10 @@ class LiveConfig(
 
     private val prefsSource: ConfigSource = PrefsSource(prefs)
     private val providerSource: ConfigSource = ProviderSource.create()
+    private val refreshInFlight = AtomicBoolean(false)
+    private val refreshExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "vgps-cfg-refresh").apply { isDaemon = true }
+    }
 
     /** 当前实际生效的通道名（`provider` / `prefs`），只用于日志。 */
     private var sourceName: String = prefsSource.name
@@ -76,6 +78,8 @@ class LiveConfig(
             TAG,
             "config channels: provider=${ProviderSource.uriDescription()} + prefs=${ConfigKeys.PREFS}",
         )
+        // 初始化阶段先同步读一次本地/远程 prefs 作为立即可用基线，再异步触发一次 provider 拉取。
+        refreshFromPrefsOnly(SystemClock.elapsedRealtimeNanos())
         refresh()
         logConfigSummary()
     }
@@ -125,8 +129,7 @@ class LiveConfig(
     fun hasRoute(): Boolean = synchronized(lock) { !routeEmpty }
 
     /**
-     * 轻量节流：最多每 500ms 检查一次；provider 优先，不可用时用 prefs 的 rev 兜底。
-     * 只有 rev / 字段变化才读全量配置并更新引擎。
+     * 非阻塞轻量节流：最多每 500ms 触发一次后台线程刷新，绝不阻塞调用方的定位/传感器线程。
      */
     fun refresh() {
         val now = SystemClock.elapsedRealtimeNanos()
@@ -138,7 +141,23 @@ class LiveConfig(
             }
             lastCheckedNanos = now
         }
+        if (!refreshInFlight.compareAndSet(false, true)) return
+        try {
+            refreshExecutor.execute {
+                try {
+                    performRefresh(SystemClock.elapsedRealtimeNanos())
+                } catch (t: Throwable) {
+                    Log.w(TAG, "async config refresh failed: ${t.message}")
+                } finally {
+                    refreshInFlight.set(false)
+                }
+            }
+        } catch (_: Throwable) {
+            refreshInFlight.set(false)
+        }
+    }
 
+    private fun performRefresh(now: Long) {
         if (providerDue(now)) {
             val fromProvider = try {
                 providerSource.read()
@@ -147,19 +166,19 @@ class LiveConfig(
                 null
             }
             if (fromProvider != null) {
-                // 只有读到有效快照才算 provider 通道生效。
                 synchronized(lock) { sourceName = providerSource.name }
                 applyIfChanged(fromProvider, now)
                 return
             }
-            // 拿不到有效快照：降级（降级日志只打一次），本轮继续走下面的 prefs 兜底。
             markProviderDown("read() returned null")
         } else if (synchronized(lock) { providerUsable }) {
-            // provider 通道生效中，1s 一次的调用额度还没到：这一轮不读 prefs。
             return
         }
 
-        // prefs 兜底通道（原有行为）：每 500ms 只读一个 rev，变了才读全量。
+        refreshFromPrefsOnly(now)
+    }
+
+    private fun refreshFromPrefsOnly(now: Long) {
         synchronized(lock) { sourceName = prefsSource.name }
         val rev = try {
             prefs?.getInt(ConfigKeys.REV, 0) ?: 0
@@ -168,8 +187,6 @@ class LiveConfig(
         }
         val appliedRev = synchronized(lock) { lastRev }
         if (rev == appliedRev) return
-        // prefs 的 rev 比当前生效配置还旧：说明拿到的是过期快照（就是这次要排查的那个问题），
-        // 不能用它把已经从 provider 读到的新配置覆盖回去。
         if (appliedRev != Int.MIN_VALUE && rev < appliedRev) {
             Diagnostics.event("prefs-stale", "prefs rev=$rev < applied rev=$appliedRev，跳过过期快照")
             return

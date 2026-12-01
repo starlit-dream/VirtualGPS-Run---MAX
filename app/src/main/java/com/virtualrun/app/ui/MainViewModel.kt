@@ -14,6 +14,7 @@ import com.starlit.vrun.xposed.config.ConfigStore
 import com.virtualrun.app.algorithm.TrajectoryUtils
 import com.virtualrun.app.map.CoordinateConverter
 import com.virtualrun.app.service.MockLocationService
+import com.virtualrun.app.service.XposedKeepAliveService
 import com.virtualrun.app.xposed.XposedConfigWriter
 import com.virtualrun.app.xposedcfg.ConfigProvider
 import kotlinx.coroutines.Dispatchers
@@ -323,6 +324,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _speed.value = 0f
             _lapCount.value = 0
             _isRunning.value = true
+            XposedKeepAliveService.start(context)
             startUiTicker()
             return
         }
@@ -358,6 +360,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         uiTickerJob?.cancel()
         uiTickerJob = null
         if (wasXposed) {
+            XposedKeepAliveService.stop(context)
             return
         }
         try {
@@ -407,6 +410,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     runningWithXposed = false
                     _speed.value = 0f
                     syncXposed(paused = true)
+                    XposedKeepAliveService.stop(getApplication<Application>())
                     break
                 }
                 delay(500)
