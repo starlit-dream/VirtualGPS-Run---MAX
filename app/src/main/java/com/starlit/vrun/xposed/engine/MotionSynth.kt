@@ -148,10 +148,15 @@ class MotionSynth(
         val stepImpulse = stepImpulseAt(elapsedNanos)
 
         val gravity = FloatArray(3) { i -> gravityBody[i].toFloat() }
+        // 真实跑步时垂直方向（沿重力轴）产生与步频同步的连续起伏波（波峰约 +5~7 m/s²），
+        // 确保使用加速度计波峰检测计步的 App 在任意采样率（20Hz~100Hz）下都能准确计步。
+        val verticalBounce = currentImpulseAmp * 1.65 * sin(stepPhase) +
+            currentImpulseAmp * 0.45 * sin(2.0 * stepPhase - 0.6) +
+            stepImpulse * 0.5
         val linearAccel = floatArrayOf(
-            (forwardAccel + stepImpulse + gauss(ACCEL_NOISE)).toFloat(),
-            (lateralAccel + 0.35 * sin(stepPhase * 0.5) + gauss(ACCEL_NOISE)).toFloat(),
-            (0.25 * stepImpulse + gauss(ACCEL_NOISE * 0.5)).toFloat(),
+            (forwardAccel + 0.35 * verticalBounce + gauss(ACCEL_NOISE)).toFloat(),
+            (lateralAccel + 0.45 * sin(stepPhase * 0.5) + gauss(ACCEL_NOISE)).toFloat(),
+            (-verticalBounce + gauss(ACCEL_NOISE * 0.5)).toFloat(),
         )
         val accel = floatArrayOf(
             gravity[0] + linearAccel[0],

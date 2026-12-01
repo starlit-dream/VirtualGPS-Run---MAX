@@ -3,6 +3,7 @@ package com.starlit.vrun.xposed.sensor
 import android.hardware.Sensor
 import android.hardware.SensorManager
 import android.os.Handler
+import android.os.HandlerThread
 import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
@@ -19,9 +20,10 @@ import java.util.WeakHashMap
  * - 连续传感器（加速度计/重力/线性加速度/陀螺仪/旋转矢量/游戏旋转矢量）：在 before 阶段覆写 values；
  * - 步数传感器（STEP_DETECTOR / STEP_COUNTER）：
  *   1. 手机静止时硬件不会触发事件，因此额外监听 BaseEventQueue.addSensor/removeSensor/dispose，
- *      由内部定时器按合成步频主动向已注册的 SensorEventQueue 派发步数事件；
- *   2. 若硬件同时触发真实步数事件，则通过独立的 [MotionSynth.consumeStepDetection] /
- *      [MotionSynth.currentStepCounter] 覆写，避免被高频传感器吞掉。
+ *      由独立时钟线程按合成步频主动向已注册的 SensorEventQueue 派发步数事件；
+ *   2. 传入 dispatchSensorEvent 的 values 数组固定分配 16 长度（对齐 AOSP SystemSensorManager
+ *      的 System.arraycopy 长度要求，避免 ArrayIndexOutOfBoundsException）；
+ *   3. STEP_COUNTER 在硬件基数（若曾观测到）之上单调累加，避免数值回退被目标 App 丢弃。
  */
 class SensorHooker(
     private val module: XposedModule,
@@ -31,10 +33,13 @@ class SensorHooker(
         private const val TAG = "VgpsXposedSensor"
         private const val QUEUE_CLASS = "android.hardware.SystemSensorManager\$SensorEventQueue"
         private const val BASE_QUEUE_CLASS = "android.hardware.SystemSensorManager\$BaseEventQueue"
-        private const val STEP_TICK_MS = 100L
+        private const val STEP_TICK_MS = 80L
+
+        /** AOSP SensorEventQueue.dispatchSensorEvent 内部按 t.values.length（最大 16）执行 arraycopy。 */
+        private const val EVENT_VALUES_LEN = 16
     }
 
-    private data class StepReg(val handle: Int, val type: Int)
+    private data class StepReg(val handle: Int, val type: Int, var initialSent: Boolean = false)
 
     private val motionSynth = MotionSynth(liveConfig)
     private val sensorTypeMap = SensorTypeMap()
@@ -44,9 +49,15 @@ class SensorHooker(
 
     private val stepLock = Any()
     private val stepQueues = WeakHashMap<Any, MutableMap<Int, StepReg>>()
-    private val stepHandler = Handler(Looper.getMainLooper())
+    private val stepClockThread = HandlerThread("vgps-step-clock").apply {
+        isDaemon = true
+        start()
+    }
+    private val stepHandler = Handler(stepClockThread.looper)
+    private val mainHandler = Handler(Looper.getMainLooper())
     private var stepTickerRunning = false
     private var lastDispatchedStepCounter = -1
+    private var stepCounterBase = 1000
     private var dispatchMethodRef: Method? = null
 
     private val stepTicker = object : Runnable {
@@ -61,14 +72,21 @@ class SensorHooker(
             }
 
             val dispatch = dispatchMethodRef
-            if (dispatch != null && liveConfig.isEnabled() && !liveConfig.isPaused() && liveConfig.hasRoute()) {
+            if (dispatch != null && liveConfig.isEnabled()) {
                 val now = SystemClock.elapsedRealtimeNanos()
-                val stepped = motionSynth.consumeStepDetection(now)
-                val count = motionSynth.currentStepCounter(now)
-                val counterChanged = count > 0 && count != lastDispatchedStepCounter
-                if (stepped || counterChanged) {
-                    if (counterChanged) lastDispatchedStepCounter = count
-                    dispatchSyntheticSteps(dispatch, snapshot, now, stepped, counterChanged, count)
+                val running = !liveConfig.isPaused() && liveConfig.hasRoute()
+                val stepped = if (running) motionSynth.consumeStepDetection(now) else false
+                val synthCount = motionSynth.currentStepCounter(now)
+                val totalCount = stepCounterBase + synthCount
+                val counterChanged = running && totalCount != lastDispatchedStepCounter
+                val needsInitial = snapshot.any { (_, regs) ->
+                    regs.any { it.type == Sensor.TYPE_STEP_COUNTER && !it.initialSent }
+                }
+                if (stepped || counterChanged || needsInitial) {
+                    if (counterChanged || needsInitial) {
+                        lastDispatchedStepCounter = totalCount
+                    }
+                    dispatchSyntheticSteps(dispatch, snapshot, now, stepped, counterChanged, totalCount)
                 }
             }
 
@@ -140,8 +158,15 @@ class SensorHooker(
                     if (values.isNotEmpty()) values[0] = 1f
                 }
                 Sensor.TYPE_STEP_COUNTER -> {
-                    val count = motionSynth.currentStepCounter(now)
-                    if (values.isNotEmpty()) values[0] = count.toFloat()
+                    if (values.isNotEmpty()) {
+                        val hwVal = values[0].toInt()
+                        if (hwVal > stepCounterBase) {
+                            stepCounterBase = hwVal
+                        }
+                        val total = stepCounterBase + motionSynth.currentStepCounter(now)
+                        lastDispatchedStepCounter = total
+                        values[0] = total.toFloat()
+                    }
                 }
             }
 
@@ -224,9 +249,10 @@ class SensorHooker(
     private fun registerStepSensor(queue: Any, sensor: Sensor) {
         val handle = SensorTypeMap.sensorHandle(sensor)
         if (handle < 0) return
+        Diagnostics.hit("step:register:${sensor.type}")
         synchronized(stepLock) {
             val map = stepQueues.getOrPut(queue) { HashMap() }
-            map[handle] = StepReg(handle, sensor.type)
+            map[handle] = StepReg(handle, sensor.type, initialSent = false)
             if (!stepTickerRunning) {
                 stepTickerRunning = true
                 stepHandler.postDelayed(stepTicker, STEP_TICK_MS)
@@ -257,40 +283,45 @@ class SensorHooker(
         nowNanos: Long,
         stepped: Boolean,
         counterChanged: Boolean,
-        count: Int,
+        totalCount: Int,
     ) {
-        inSyntheticDispatch.set(true)
-        try {
-            for ((queue, regs) in snapshot) {
-                for (reg in regs) {
-                    when (reg.type) {
-                        Sensor.TYPE_STEP_DETECTOR -> if (stepped) {
-                            Diagnostics.hit("sensor:synth_step_detector")
-                            dispatch.invoke(
-                                queue,
-                                reg.handle,
-                                floatArrayOf(1f),
-                                SensorManager.SENSOR_STATUS_ACCURACY_HIGH,
-                                nowNanos,
-                            )
-                        }
-                        Sensor.TYPE_STEP_COUNTER -> if (counterChanged) {
-                            Diagnostics.hit("sensor:synth_step_counter")
-                            dispatch.invoke(
-                                queue,
-                                reg.handle,
-                                floatArrayOf(count.toFloat()),
-                                SensorManager.SENSOR_STATUS_ACCURACY_HIGH,
-                                nowNanos,
-                            )
+        mainHandler.post {
+            inSyntheticDispatch.set(true)
+            try {
+                for ((queue, regs) in snapshot) {
+                    for (reg in regs) {
+                        when (reg.type) {
+                            Sensor.TYPE_STEP_DETECTOR -> if (stepped) {
+                                Diagnostics.hit("sensor:synth_step_detector")
+                                val buf = FloatArray(EVENT_VALUES_LEN).apply { this[0] = 1f }
+                                dispatch.invoke(
+                                    queue,
+                                    reg.handle,
+                                    buf,
+                                    SensorManager.SENSOR_STATUS_ACCURACY_HIGH,
+                                    nowNanos,
+                                )
+                            }
+                            Sensor.TYPE_STEP_COUNTER -> if (counterChanged || !reg.initialSent) {
+                                reg.initialSent = true
+                                Diagnostics.hit("sensor:synth_step_counter")
+                                val buf = FloatArray(EVENT_VALUES_LEN).apply { this[0] = totalCount.toFloat() }
+                                dispatch.invoke(
+                                    queue,
+                                    reg.handle,
+                                    buf,
+                                    SensorManager.SENSOR_STATUS_ACCURACY_HIGH,
+                                    nowNanos,
+                                )
+                            }
                         }
                     }
                 }
+            } catch (t: Throwable) {
+                Log.w(TAG, "dispatch synthetic step failed: ${t.message}")
+            } finally {
+                inSyntheticDispatch.set(false)
             }
-        } catch (t: Throwable) {
-            Log.w(TAG, "dispatch synthetic step failed: ${t.message}")
-        } finally {
-            inSyntheticDispatch.set(false)
         }
     }
 
