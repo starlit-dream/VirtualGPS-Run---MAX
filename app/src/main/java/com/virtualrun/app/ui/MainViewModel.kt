@@ -13,18 +13,17 @@ import com.google.android.gms.maps.model.LatLng
 import com.starlit.vrun.xposed.config.ConfigStore
 import com.virtualrun.app.algorithm.TrajectoryUtils
 import com.virtualrun.app.map.CoordinateConverter
-import com.virtualrun.app.model.Route
 import com.virtualrun.app.service.MockLocationService
 import com.virtualrun.app.xposed.XposedConfigWriter
 import com.virtualrun.app.xposedcfg.ConfigProvider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -38,7 +37,7 @@ data class XposedStatus(
     val routePointCount: Int = 0,
     /** 坐标模式：0=自动，1=原样，2=反向。 */
     val coordMode: Int = 0,
-    /** 配置通道（ContentProvider）ping 结果：null = 还没检测。 */
+    /** 配置通道（ContentProvider）本进程自检结果：null = 还没检测。 */
     val providerReachable: Boolean? = null,
 )
 
@@ -52,6 +51,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _basePace = MutableStateFlow(6.0f)
     val basePace: StateFlow<Float> = _basePace.asStateFlow()
 
+    /** 当前定位点，统一约定为 WGS-84（由 OSMapScreen 绘制到高德底图时统一转 GCJ-02）。 */
     private val _currentLocation = MutableStateFlow<LatLng?>(null)
     val currentLocation: StateFlow<LatLng?> = _currentLocation.asStateFlow()
 
@@ -75,8 +75,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     /** Xposed 模式下的界面进度协程。不走前台服务，也就不需要模拟位置权限。 */
     private var uiTickerJob: Job? = null
 
+    /** 记录本次开跑实际采用的模式，避免运行中切换开关导致误操作或漏停服务。 */
+    private var runningWithXposed = false
+
     init {
         val config = xposedWriter.read()
+        _basePace.value = (config.paceSecPerKm / 60f).coerceIn(3f, 15f)
         _xposedStatus.value = XposedStatus(
             enabled = config.enabled,
             rev = config.rev,
@@ -88,8 +92,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /**
-     * 检测配置通道（[ConfigProvider]）能否被外部调用。
-     * 目标进程里的 hook 就是走这条通道读实时配置，所以这里 ping 通了基本可以确认通道可用。
+     * 在本进程内自检 [ConfigProvider] 是否可响应。
      */
     fun refreshProviderStatus() {
         viewModelScope.launch {
@@ -138,6 +141,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 if (completed) {
                     _speed.value = 0f
                     _isRunning.value = false
+                    runningWithXposed = false
                 }
             }
         }
@@ -163,6 +167,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun addRoutePoint(latLng: LatLng) {
         val currentPoints = _routePoints.value
+        val pausedWhileEditing = if (_isRunning.value) null else true
 
         // 检查点击的是否是起点，如果是，则闭合曲线进入循环模式
         if (currentPoints.size >= 3) {
@@ -176,7 +181,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 if (TrajectoryUtils.calculateDistance(last, start) > 5f) {
                     _routePoints.value = currentPoints + start
                     _isLoopMode.value = true
-                    syncXposed(loop = true, routeJson = buildRouteJson(_routePoints.value))
+                    syncXposed(
+                        loop = true,
+                        routeJson = buildRouteJson(_routePoints.value),
+                        paused = pausedWhileEditing,
+                    )
                     return
                 }
             }
@@ -185,16 +194,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val isFirstPoint = currentPoints.isEmpty()
         _routePoints.value = currentPoints + latLng
         _isLoopMode.value = false
-        // 第一个点就是用户的当前位置：作为“没有路线时”的固定起点写入配置。
-        // 地图点击是 GCJ-02，注入端用 WGS-84。
+        // 第一个点作为“没有路线时”的固定起点写入配置，转换规则与当前 coordMode 保持一致。
         val origin = if (isFirstPoint) {
-            CoordinateConverter.gcj02ToWgs84(latLng.latitude, latLng.longitude)
+            convertMapPoint(latLng)
         } else {
             null
         }
         syncXposed(
             loop = false,
             routeJson = buildRouteJson(_routePoints.value),
+            paused = pausedWhileEditing,
             originLat = origin?.first,
             originLng = origin?.second,
         )
@@ -212,7 +221,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (TrajectoryUtils.calculateDistance(last, start) > 1f) {
             _routePoints.value = currentPoints + start
             _isLoopMode.value = true
-            syncXposed(loop = true, routeJson = buildRouteJson(_routePoints.value))
+            syncXposed(
+                loop = true,
+                routeJson = buildRouteJson(_routePoints.value),
+                paused = if (_isRunning.value) null else true,
+            )
             Log.d("MainViewModel", "路线已闭环，进入循环模式")
         }
     }
@@ -224,15 +237,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _isLoopMode.value = false
         _currentLocation.value = null
         _speed.value = 0f
-        syncXposed(loop = false, routeJson = "")
+        syncXposed(
+            loop = false,
+            routeJson = "",
+            paused = if (_isRunning.value) null else true,
+        )
     }
 
     fun setBasePace(pace: Float, context: Context? = null) {
         _basePace.value = pace
         syncXposed(paceSecPerKm = (pace * 60f).roundToInt().coerceIn(ConfigStore.MIN_PACE, ConfigStore.MAX_PACE))
         Log.d("MainViewModel", "配速调整为: $pace 分/km")
-        // 如果正在运行，实时更新服务中的配速
-        if (_isRunning.value && context != null) {
+        // 仅在系统 MockLocationService 运行时向服务发送配速更新，Xposed 模式下不拉起前台服务。
+        if (_isRunning.value && !runningWithXposed && context != null) {
             try {
                 val intent = Intent(context, MockLocationService::class.java).apply {
                     action = MockLocationService.ACTION_UPDATE_PARAMS
@@ -250,43 +267,58 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         syncXposed(enabled = enabled)
     }
 
-    /** 切换坐标模式后立即按新模式重写当前路线，hook 端下次 provider 刷新即可生效。 */
+    /** 切换坐标模式后立即按新模式重写当前路线与起点，hook 端下次刷新即可生效。 */
     fun setCoordMode(mode: Int) {
         val nextMode = mode.coerceIn(0, 2)
+        val firstPoint = _routePoints.value.firstOrNull()
+        val origin = firstPoint?.let { convertMapPoint(it, nextMode) }
         syncXposed(
             coordMode = nextMode,
             routeJson = buildRouteJson(_routePoints.value, nextMode),
+            originLat = origin?.first,
+            originLng = origin?.second,
         )
     }
 
     /**
      * 把一个明显的位置（路线起点往北 100 米）写进配置，用于确认目标应用是否跟随。
+     * 注意：_currentLocation 统一为 WGS-84，回退使用时需先转回 GCJ-02，避免被 buildRouteJson 二次反偏。
      */
     fun sendXposedTestPoint() {
-        val start = _routePoints.value.firstOrNull()
-            ?: _currentLocation.value
+        val startGcj = _routePoints.value.firstOrNull()
+            ?: _currentLocation.value?.let { wgs ->
+                val gcj = CoordinateConverter.wgs84ToGcj02(wgs.latitude, wgs.longitude)
+                LatLng(gcj.first, gcj.second)
+            }
             ?: LatLng(39.9042, 116.4074)
-        val testPoint = LatLng(start.latitude + 0.0009, start.longitude)
+        val testPoint = LatLng(startGcj.latitude + 0.0009, startGcj.longitude)
+        val origin = convertMapPoint(startGcj)
         syncXposed(
-            routeJson = buildRouteJson(listOf(start, testPoint)),
+            routeJson = buildRouteJson(listOf(startGcj, testPoint)),
             loop = false,
             paused = false,
+            originLat = origin.first,
+            originLng = origin.second,
         )
     }
 
     fun startRunning(context: Context) {
         if (_routePoints.value.size < 2) return
 
+        val firstOrigin = convertMapPoint(_routePoints.value.first())
         syncXposed(
             paused = false,
             paceSecPerKm = (_basePace.value * 60f).roundToInt().coerceIn(ConfigStore.MIN_PACE, ConfigStore.MAX_PACE),
             loop = _isLoopMode.value,
             routeJson = buildRouteJson(_routePoints.value),
+            originLat = firstOrigin.first,
+            originLng = firstOrigin.second,
         )
 
         // 注入模式：位置由目标进程里的 hook 产生，不经过系统 Mock Location，
         // 因此既不需要「选择模拟位置信息应用」，也不需要前台服务。
         if (_xposedStatus.value.enabled) {
+            runningWithXposed = true
             _progress.value = 0f
             _speed.value = 0f
             _lapCount.value = 0
@@ -296,6 +328,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         try {
+            runningWithXposed = false
             val serviceIntent = Intent(context, MockLocationService::class.java).apply {
                 action = MockLocationService.ACTION_START_MOCK
                 putExtra(MockLocationService.EXTRA_PACE, _basePace.value)
@@ -316,13 +349,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun stopRunning(context: Context) {
         if (!_isRunning.value) return
+        val wasXposed = runningWithXposed
+        runningWithXposed = false
         _isRunning.value = false
         _speed.value = 0f
         syncXposed(paused = true)
 
-        if (_xposedStatus.value.enabled) {
-            uiTickerJob?.cancel()
-            uiTickerJob = null
+        uiTickerJob?.cancel()
+        uiTickerJob = null
+        if (wasXposed) {
             return
         }
         try {
@@ -337,30 +372,40 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /**
-     * 注入模式下的界面刷新：按路线总长和配速推一个近似进度，
-     * 位置沿折线按进度插值，纯 UI 用，不影响注入给目标应用的数据。
+     * 注入模式下的界面刷新：按路线总长和实时配速积分推进进度，
+     * 输出的 _currentLocation 统一转为 WGS-84，与 MockLocationService 保持同一坐标系约定，
+     * 避免 OSMapScreen 再次执行 wgs84ToGcj02 造成二次偏移。
      */
     private fun startUiTicker() {
         uiTickerJob?.cancel()
         val points = _routePoints.value
         val totalDistance = getCurrentRouteDistance().coerceAtLeast(1f)
-        val speedMps = 1000f / (_basePace.value.coerceAtLeast(0.1f) * 60f)
-        val durationMs = (totalDistance / speedMps * 1000f).coerceAtLeast(1000f)
-        val startedAt = System.currentTimeMillis()
         val loop = _isLoopMode.value
-        _speed.value = speedMps
+        var lastTickMs = System.currentTimeMillis()
+        var distanceM = 0f
 
         uiTickerJob = viewModelScope.launch {
             while (isActive && _isRunning.value) {
-                val elapsedMs = (System.currentTimeMillis() - startedAt).toFloat()
-                val raw = elapsedMs / durationMs
+                val nowMs = System.currentTimeMillis()
+                val dtSec = ((nowMs - lastTickMs).coerceAtLeast(0L)) / 1000f
+                lastTickMs = nowMs
+
+                val speedMps = 1000f / (_basePace.value.coerceAtLeast(0.1f) * 60f)
+                distanceM += speedMps * dtSec
+                val raw = distanceM / totalDistance
                 val frac = if (loop) raw % 1f else raw.coerceIn(0f, 1f)
                 _progress.value = frac
                 _speed.value = speedMps
                 _lapCount.value = if (loop) raw.toInt() else 0
-                _currentLocation.value = interpolateAlong(points, frac)
+                val gcj = interpolateAlong(points, frac)
+                _currentLocation.value = gcj?.let {
+                    val wgs = CoordinateConverter.gcj02ToWgs84(it.latitude, it.longitude)
+                    LatLng(wgs.first, wgs.second)
+                }
                 if (!loop && raw >= 1f) {
                     _isRunning.value = false
+                    runningWithXposed = false
+                    _speed.value = 0f
                     syncXposed(paused = true)
                     break
                 }
@@ -436,17 +481,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /**
+     * 地图点击点为 GCJ-02（高德瓦片坐标系）：
+     * 0=自动（GCJ-02 → WGS-84）；1=原样（不转换）；2=反向（WGS-84 → GCJ-02）。
+     */
+    private fun convertMapPoint(
+        point: LatLng,
+        coordMode: Int = _xposedStatus.value.coordMode,
+    ): Pair<Double, Double> = when (coordMode) {
+        1 -> point.latitude to point.longitude
+        2 -> CoordinateConverter.wgs84ToGcj02(point.latitude, point.longitude)
+        else -> CoordinateConverter.gcj02ToWgs84(point.latitude, point.longitude)
+    }
+
     private fun buildRouteJson(points: List<LatLng>, coordMode: Int = _xposedStatus.value.coordMode): String {
         if (points.isEmpty()) return ""
         val arr = JSONArray()
         points.forEach { point ->
-            // 地图点击点是 GCJ-02（高德瓦片坐标系）。
-            // 0=自动：GCJ-02 → WGS-84；1=原样：不转换；2=反向：WGS-84 → GCJ-02。
-            val (lat, lng) = when (coordMode) {
-                1 -> point.latitude to point.longitude
-                2 -> CoordinateConverter.wgs84ToGcj02(point.latitude, point.longitude)
-                else -> CoordinateConverter.gcj02ToWgs84(point.latitude, point.longitude)
-            }
+            val (lat, lng) = convertMapPoint(point, coordMode)
             arr.put(
                 JSONObject()
                     .put("lat", lat)

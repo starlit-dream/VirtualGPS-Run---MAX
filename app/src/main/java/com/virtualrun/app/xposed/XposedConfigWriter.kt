@@ -2,7 +2,6 @@ package com.virtualrun.app.xposed
 
 import android.content.Context
 import android.util.Log
-import com.starlit.vrun.xposed.config.ConfigKeys
 import com.starlit.vrun.xposed.config.ConfigStore
 import com.starlit.vrun.xposed.config.ModuleConfig
 import org.json.JSONArray
@@ -10,14 +9,13 @@ import org.json.JSONArray
 /**
  * 前端写入 `SharedPreferences("vrun_xposed")`。
  *
- * 单 APK 化后，前端与 hook 端通过 libxposed `getRemotePreferences("vrun_xposed")`
- * 共享同一份 prefs；每次修改都递增 [ConfigKeys.REV]，hook 端据此感知变化。
+ * 优先通过 [ConfigStore.openLocalPrefs] 以 LSPosed 兼容模式打开，
+ * 与 `ConfigProvider` 和 libxposed `getRemotePreferences("vrun_xposed")` 共享同一份 prefs；
+ * 每次修改都递增 rev，hook 端据此感知变化。
  */
 class XposedConfigWriter(context: Context) {
 
-    private val prefs = context.applicationContext
-        .getSharedPreferences(ConfigKeys.PREFS, Context.MODE_PRIVATE)
-    private val store = ConfigStore(prefs)
+    private val store = ConfigStore.local(context)
 
     fun read(): ModuleConfig = store.read()
 
@@ -66,7 +64,7 @@ class XposedConfigWriter(context: Context) {
         Log.i(
             WRITE_TAG,
             "write rev=${config.rev} route=$count first=$first " +
-                "paused=${config.paused} enabled=${config.enabled}",
+                "paused=${config.paused} enabled=${config.enabled} coord=${config.coordMode}",
         )
     }
 

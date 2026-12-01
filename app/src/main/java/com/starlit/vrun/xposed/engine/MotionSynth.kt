@@ -19,10 +19,11 @@ import kotlin.random.Random
  * - 陀螺仪   = 偏航角速度 + 零偏 + 噪声
  * - 旋转矢量 = 对陀螺积分得到的四元数；加速度计里的重力方向由该四元数旋出，
  *              二者按构造自洽
- * - 步数     = 按配速换算步频（165–180 spm），DETECTOR 输出 1.0，COUNTER 单调累加
+ * - 步数     = 按配速换算步频（165–180 spm），DETECTOR 与 COUNTER 独立消费，
+ *              不会被高频加速度/陀螺仪回调提前吞掉
  *
- * 配置由 [LiveConfig] 实时提供；`paused=true` 或没有路线时速度与位置冻结，
- * 加速度只剩重力 + 噪声，不产生步数。
+ * 线程安全：多路传感器与步数定时器可能并发调用，内部统一加锁并对 5ms 内的连续采样复用
+ * 同一帧运动学状态，避免极小 dt 引发导数尖峰。
  */
 class MotionSynth(
     private val liveConfig: LiveConfig,
@@ -39,6 +40,9 @@ class MotionSynth(
         private const val STEP_IMPULSE_AMP = 3.0
         private const val STEP_IMPULSE_SIGMA_S = 0.014
         private const val STEP_IMPULSE_SUPPORT_S = 0.06
+
+        /** 5ms 内到达的多路传感器共享同一帧运动学计算，避免 dt 趋近 0 产生导数抖动。 */
+        private const val MIN_SYNTH_INTERVAL_NANOS = 5_000_000L
     }
 
     data class Frame(
@@ -50,11 +54,10 @@ class MotionSynth(
         val stepCounter: Int,
     )
 
-    private data class StepInfo(val detected: Boolean, val count: Int)
-
     private val random = Random.Default
 
     private var lastNanos: Long? = null
+    private var lastFrame: Frame? = null
     private var lastHeadingDeg: Double? = null
     private var lastSpeedMps: Double? = null
 
@@ -62,26 +65,43 @@ class MotionSynth(
     private var quatInitialized = false
 
     private var stepCounter = 0
+    private var pendingStepDetections = 0
     private var lastStepNanos = Long.MIN_VALUE
     private var lastStepCenterNanos = Long.MIN_VALUE
 
+    @Synchronized
     fun synthesize(elapsedNanos: Long): Frame {
         val state = liveConfig.stateAt(elapsedNanos)
         val paused = liveConfig.isPaused()
         val holding = !liveConfig.hasRoute()
 
-        val dt = if (lastNanos == null) {
+        if (!paused && !holding) {
+            advanceSteps(elapsedNanos, liveConfig.paceSecPerKm())
+        }
+
+        val cached = lastFrame
+        val prevNanos = lastNanos
+        if (cached != null && prevNanos != null &&
+            elapsedNanos - prevNanos in 0 until MIN_SYNTH_INTERVAL_NANOS
+        ) {
+            return cached.copy(
+                elapsedNanos = elapsedNanos,
+                stepDetected = pendingStepDetections > 0,
+                stepCounter = stepCounter,
+            )
+        }
+
+        val dt = if (prevNanos == null) {
             0.0
         } else {
-            (elapsedNanos - lastNanos!!).coerceAtLeast(0L) / 1e9
+            (elapsedNanos - prevNanos).coerceAtLeast(0L) / 1e9
         }
         lastNanos = elapsedNanos
 
         if (paused || holding) {
-            return synthesizePaused(elapsedNanos, state)
+            return synthesizePaused(elapsedNanos, state).also { lastFrame = it }
         }
 
-        val paceSecPerKm = liveConfig.paceSecPerKm()
         val headingRad = Math.toRadians(state.headingDeg)
         val yawRate = if (lastHeadingDeg != null && dt > 0.0) {
             angleDiffRad(headingRad, Math.toRadians(lastHeadingDeg!!)) / dt
@@ -115,8 +135,6 @@ class MotionSynth(
 
         // 重力方向直接由积分出的四元数旋转得到，保证与旋转矢量自洽。
         val gravityBody = rotateVector(doubleArrayOf(0.0, 0.0, -GRAVITY), conjugate(quat))
-
-        val step = stepState(elapsedNanos, paceSecPerKm)
         val stepImpulse = stepImpulseAt(elapsedNanos)
 
         val accel = FloatArray(3)
@@ -139,9 +157,40 @@ class MotionSynth(
             accel = accel,
             gyro = gyro,
             rotationVector = rotationVector,
-            stepDetected = step.detected,
-            stepCounter = step.count,
-        )
+            stepDetected = pendingStepDetections > 0,
+            stepCounter = stepCounter,
+        ).also { lastFrame = it }
+    }
+
+    /**
+     * 专供 STEP_DETECTOR 消费：推进步频并消耗一次未派发的步数触发，
+     * 避免被加速度计/陀螺仪高频回调提前吞掉。
+     */
+    @Synchronized
+    fun consumeStepDetection(elapsedNanos: Long): Boolean {
+        liveConfig.refresh()
+        if (!liveConfig.isEnabled() || liveConfig.isPaused() || !liveConfig.hasRoute()) {
+            pausedStepState(elapsedNanos)
+            return false
+        }
+        advanceSteps(elapsedNanos, liveConfig.paceSecPerKm())
+        if (pendingStepDetections > 0) {
+            pendingStepDetections--
+            return true
+        }
+        return false
+    }
+
+    /** 专供 STEP_COUNTER 读取当前单调累计步数。 */
+    @Synchronized
+    fun currentStepCounter(elapsedNanos: Long): Int {
+        liveConfig.refresh()
+        if (!liveConfig.isEnabled() || liveConfig.isPaused() || !liveConfig.hasRoute()) {
+            pausedStepState(elapsedNanos)
+            return stepCounter
+        }
+        advanceSteps(elapsedNanos, liveConfig.paceSecPerKm())
+        return stepCounter
     }
 
     private fun synthesizePaused(elapsedNanos: Long, state: RouteEngine.RouteState): Frame {
@@ -182,28 +231,30 @@ class MotionSynth(
         )
     }
 
-    private fun stepState(elapsedNanos: Long, paceSecPerKm: Int): StepInfo {
+    private fun advanceSteps(elapsedNanos: Long, paceSecPerKm: Int) {
         if (lastStepNanos == Long.MIN_VALUE) {
             lastStepNanos = elapsedNanos
             lastStepCenterNanos = elapsedNanos - (STEP_IMPULSE_SUPPORT_S * 1e9).toLong()
-            return StepInfo(false, 0)
+            return
         }
 
         val interval = stepIntervalNanos(paceSecPerKm)
-        var detected = false
         while (elapsedNanos - lastStepNanos >= interval) {
             lastStepNanos += interval
             lastStepCenterNanos = lastStepNanos
             stepCounter++
-            detected = true
+            // 上限保护，避免长时间无监听者时堆积过多待发步数。
+            if (pendingStepDetections < 4) {
+                pendingStepDetections++
+            }
         }
-        return StepInfo(detected, stepCounter)
     }
 
     private fun pausedStepState(elapsedNanos: Long) {
         // 暂停时不推进步频相位，恢复后从当前时刻重新计步，避免一次补发大量步数。
         lastStepNanos = elapsedNanos
         lastStepCenterNanos = elapsedNanos - (STEP_IMPULSE_SUPPORT_S * 1e9).toLong()
+        pendingStepDetections = 0
     }
 
     private fun stepIntervalNanos(paceSecPerKm: Int): Long {

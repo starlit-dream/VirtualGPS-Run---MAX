@@ -3,9 +3,10 @@ package com.starlit.vrun.xposed.sensor
 import android.hardware.Sensor
 import android.util.SparseArray
 import java.lang.reflect.Field
+import java.util.concurrent.ConcurrentHashMap
 
 /**
- * handle -> sensor type 映射。
+ * handle -> sensor type 映射（线程安全，支持多个 SensorEventQueue）。
  *
  * 优先从 SystemSensorManager$SensorEventQueue 反射拿到：
  * 1. BaseEventQueue.mSensors（SparseArray，key 本身就是 handle）；
@@ -14,22 +15,22 @@ import java.lang.reflect.Field
  *
  * 若完全拿不到 handle，则退回用 type 作为索引（仅覆盖我们关心的五个 type）。
  */
-class SensorTypeMap(private val queue: Any) {
+class SensorTypeMap {
 
-    private val handleToType = HashMap<Int, Int>()
+    private val handleToType = ConcurrentHashMap<Int, Int>()
 
-    fun typeForHandle(handle: Int): Int {
-        if (handleToType.isEmpty()) {
-            build()
-        }
+    fun typeForHandle(queue: Any, handle: Int): Int {
+        handleToType[handle]?.let { return it }
+        scan(queue)
+        handleToType[handle]?.let { return it }
         if (handleToType.isNotEmpty()) {
-            return handleToType[handle] ?: UNKNOWN
+            return UNKNOWN
         }
         // 兜底：把 handle 直接当 type 索引。
         return if (handle in COVERED_TYPES) handle else UNKNOWN
     }
 
-    private fun build() {
+    private fun scan(queue: Any) {
         // 方式 1：BaseEventQueue.mSensors
         try {
             val sparse = findField(queue.javaClass, "mSensors")?.get(queue) as? SparseArray<*>
@@ -54,47 +55,12 @@ class SensorTypeMap(private val queue: Any) {
                 val handle = sensorHandle(sensor)
                 if (handle >= 0) {
                     handleToType[handle] = type
-                } else if (!handleToType.containsKey(type)) {
-                    handleToType[type] = type
+                } else {
+                    handleToType.putIfAbsent(type, type)
                 }
             }
         } catch (_: Throwable) {
         }
-    }
-
-    private fun sensorHandle(sensor: Sensor): Int {
-        try {
-            val method = Sensor::class.java.getDeclaredMethod("getHandle")
-            method.isAccessible = true
-            return method.invoke(sensor) as Int
-        } catch (_: Throwable) {
-        }
-        try {
-            val field = findField(Sensor::class.java, "mHandle")
-            return (field?.get(sensor) as? Int) ?: -1
-        } catch (_: Throwable) {
-        }
-        try {
-            val method = Sensor::class.java.getDeclaredMethod("getId")
-            method.isAccessible = true
-            return method.invoke(sensor) as Int
-        } catch (_: Throwable) {
-        }
-        return -1
-    }
-
-    private fun findField(clazz: Class<*>, name: String): Field? {
-        var c: Class<*>? = clazz
-        while (c != null) {
-            try {
-                val field = c.getDeclaredField(name)
-                field.isAccessible = true
-                return field
-            } catch (_: NoSuchFieldException) {
-            }
-            c = c.superclass
-        }
-        return null
     }
 
     companion object {
@@ -106,5 +72,40 @@ class SensorTypeMap(private val queue: Any) {
             Sensor.TYPE_STEP_DETECTOR,
             Sensor.TYPE_STEP_COUNTER,
         )
+
+        fun sensorHandle(sensor: Sensor): Int {
+            try {
+                val method = Sensor::class.java.getDeclaredMethod("getHandle")
+                method.isAccessible = true
+                return method.invoke(sensor) as Int
+            } catch (_: Throwable) {
+            }
+            try {
+                val field = findField(Sensor::class.java, "mHandle")
+                return (field?.get(sensor) as? Int) ?: -1
+            } catch (_: Throwable) {
+            }
+            try {
+                val method = Sensor::class.java.getDeclaredMethod("getId")
+                method.isAccessible = true
+                return method.invoke(sensor) as Int
+            } catch (_: Throwable) {
+            }
+            return -1
+        }
+
+        private fun findField(clazz: Class<*>, name: String): Field? {
+            var c: Class<*>? = clazz
+            while (c != null) {
+                try {
+                    val field = c.getDeclaredField(name)
+                    field.isAccessible = true
+                    return field
+                } catch (_: NoSuchFieldException) {
+                }
+                c = c.superclass
+            }
+            return null
+        }
     }
 }

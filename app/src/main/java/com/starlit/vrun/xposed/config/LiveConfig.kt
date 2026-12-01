@@ -25,15 +25,8 @@ import com.starlit.vrun.xposed.engine.RouteJson
  *   额度没到的那一轮直接跳过，不去读 prefs；
  * - provider 抛异常 / 返回 null（Unknown URL、SecurityException、拿不到 Context 等）
  *   时降级到 prefs，降级日志**只打一次**，之后每 10s 静默重试，恢复了自动切回；
- * - 只有 rev 或字段真正变化时才重建 [RouteEngine]（重建会把路线时钟起点重置到现在，
- *   所以绝不能在配置没变时重建）。
- *
- * 其余行为与之前一致：
- *
- * - 重建时以当前 [SystemClock.elapsedRealtimeNanos] 为时间起点；
- * - `paused=true` 时冻结位置与朝向，速度置 0；
- * - 路线为空时不移动：位置固定在起点（`originLat`/`originLng`，缺省 0,0），
- *   并且每秒最多打一条 WARN 提示用户“没有路线，注入不会移动”。
+ * - 只有 rev 或字段真正变化时才更新引擎：若路线和闭环模式未变（例如运行中调配速或暂停/恢复），
+ *   则保留当前已跑距离无缝续跑，避免被瞬间拉回起点。
  */
 class LiveConfig(
     private val prefs: SharedPreferences?,
@@ -72,10 +65,11 @@ class LiveConfig(
 
     private var lastNoRouteWarnAtMs = Long.MIN_VALUE
     private var lastConfigSummaryAtMs = Long.MIN_VALUE
-    private var routeEngine = buildEngine(config, SystemClock.elapsedRealtimeNanos())
+    private var routeEngine = buildEngine(config, SystemClock.elapsedRealtimeNanos(), 0.0)
 
     private var frozenPosition: GeoPoint? = null
     private var frozenHeadingDeg = 0.0
+    private var lastDistanceM = 0.0
 
     init {
         Log.i(
@@ -132,7 +126,7 @@ class LiveConfig(
 
     /**
      * 轻量节流：最多每 500ms 检查一次；provider 优先，不可用时用 prefs 的 rev 兜底。
-     * 只有 rev / 字段变化才读全量配置并重建引擎。
+     * 只有 rev / 字段变化才读全量配置并更新引擎。
      */
     fun refresh() {
         val now = SystemClock.elapsedRealtimeNanos()
@@ -160,7 +154,7 @@ class LiveConfig(
             }
             // 拿不到有效快照：降级（降级日志只打一次），本轮继续走下面的 prefs 兜底。
             markProviderDown("read() returned null")
-        } else if (providerUsable) {
+        } else if (synchronized(lock) { providerUsable }) {
             // provider 通道生效中，1s 一次的调用额度还没到：这一轮不读 prefs。
             return
         }
@@ -200,18 +194,21 @@ class LiveConfig(
             synchronized(lock) {
                 frozenPosition = routeState.position
                 frozenHeadingDeg = routeState.headingDeg
+                lastDistanceM = routeState.distanceM
             }
             return routeState
         }
 
-        val position = synchronized(lock) { frozenPosition } ?: routeState.position
-        val heading = synchronized(lock) { frozenHeadingDeg }
+        val (position, heading, dist) = synchronized(lock) {
+            Triple(frozenPosition ?: routeState.position, frozenHeadingDeg, lastDistanceM)
+        }
         return RouteEngine.RouteState(
             elapsedNanos = elapsedNanos,
             position = position,
             headingDeg = heading,
             speedMps = 0.0,
             lap = 0,
+            distanceM = dist,
         )
     }
 
@@ -254,21 +251,42 @@ class LiveConfig(
     }
 
     /**
-     * 配置变化才应用：`ModuleConfig` 是 data class，rev 或任一字段变化都会重建引擎。
-     * 没变化时只同步 rev，避免每次 provider 调用都把路线时钟拨回起点。
+     * 配置变化才应用：
+     * - 若路线和闭环标志没变（例如运行中调配速、暂停后恢复、切换开关），
+     *   保留当前已跑距离无缝续跑，避免被瞬间拉回起点；
+     * - 若路线或闭环标志变化，则从新路线起点（distance=0）重新开始。
      */
     private fun applyIfChanged(cfg: ModuleConfig, nowNanos: Long) {
-        val changed = synchronized(lock) { cfg != config }
-        if (!changed) {
-            synchronized(lock) { lastRev = cfg.rev }
-            return
-        }
+        var changed = false
         synchronized(lock) {
+            if (cfg == config) {
+                lastRev = cfg.rev
+                return
+            }
+            changed = true
+            val prev = config
+            val sameRoute = prev.routeJson == cfg.routeJson && prev.loop == cfg.loop
+            val resumeDistance = if (sameRoute && !routeEmpty) {
+                if (!prev.paused) {
+                    routeEngine.stateAt(nowNanos).distanceM
+                } else {
+                    lastDistanceM
+                }
+            } else {
+                0.0
+            }
+            if (!sameRoute) {
+                frozenPosition = null
+                frozenHeadingDeg = 0.0
+            }
+            lastDistanceM = resumeDistance
             lastRev = cfg.rev
             config = cfg
-            routeEngine = buildEngine(cfg, nowNanos)
+            routeEngine = buildEngine(cfg, nowNanos, resumeDistance)
         }
-        logConfigSummary()
+        if (changed) {
+            logConfigSummary()
+        }
     }
 
     /**
@@ -343,7 +361,11 @@ class LiveConfig(
         Log.w(TAG, message)
     }
 
-    private fun buildEngine(cfg: ModuleConfig, startNanos: Long): RouteEngine {
+    private fun buildEngine(
+        cfg: ModuleConfig,
+        startNanos: Long,
+        initialDistanceM: Double,
+    ): RouteEngine {
         val route = RouteJson.parse(cfg.routeJson)
         val origin = if (route.isEmpty() && cfg.hasOrigin) {
             GeoPoint(cfg.originLat!!, cfg.originLng!!)
@@ -359,6 +381,7 @@ class LiveConfig(
             paceSecPerKm = cfg.paceSecPerKm,
             startNanos = startNanos,
             holdOrigin = origin,
+            initialDistanceM = if (route.isEmpty()) 0.0 else initialDistanceM,
         )
     }
 }

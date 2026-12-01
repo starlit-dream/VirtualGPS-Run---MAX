@@ -43,11 +43,13 @@ class ProviderSource private constructor() : ConfigSource {
     override val name: String = "provider"
 
     /** 目标进程启动早期可能还拿不到 Context，这里惰性解析并缓存成功的那一个。 */
+    @Volatile
     private var resolver: ContentResolver? = null
 
     /** 同一条失败原因只打一次日志，避免 10s 一次的静默重试刷屏；成功后再重置。 */
     private var lastFailure: String? = null
 
+    @Synchronized
     override fun read(): ModuleConfig? {
         val contentResolver = resolver ?: resolveResolver() ?: return null
         // 不自己拼 callingPackage：系统会按当前进程的真实 uid/包名填写，
@@ -55,10 +57,15 @@ class ProviderSource private constructor() : ConfigSource {
         val reply = try {
             contentResolver.call(URI, ConfigProvider.METHOD_SNAPSHOT, null, null)
         } catch (t: Throwable) {
-            // 可能这次拿到的是 system context（Application 还没创建）：丢掉缓存，
-            // 下次重试时重新按三级顺序解析，等目标 Application 可用后自动恢复。
+            // 可能这次拿到的是 system context（Application 还没创建），
+            // 或者受 Android 11+ 包可见性限制找不到 authority：丢掉缓存以便下次重试。
             resolver = null
-            logFailure("provider call", t)
+            val hint = if (t is IllegalArgumentException || t is SecurityException) {
+                " (Android 11+ 包可见性可能拦截了外部 provider，已降级到 remote prefs)"
+            } else {
+                ""
+            }
+            logFailure("provider call$hint", t)
             return null
         } ?: run {
             resolver = null

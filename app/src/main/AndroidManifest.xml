@@ -42,6 +42,10 @@
             </intent-filter>
         </activity>
 
+        <activity
+            android:name="com.starlit.vrun.xposed.SettingsActivity"
+            android:exported="false" />
+
         <!--
             配置只读通道：目标进程里的 hook 通过 ContentResolver.call 拿实时配置快照
             （不依赖 libxposed remote prefs 的快照语义）。未设 permission，必须 exported。

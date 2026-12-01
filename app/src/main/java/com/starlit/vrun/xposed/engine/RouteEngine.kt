@@ -13,8 +13,8 @@ import kotlin.math.sin
  * 折线路线引擎：
  * 1. 顶点处用定长圆弧做圆角；
  * 2. 全路线约 3 米等距重采样；
- * 3. 闭环时每圈给一个轻微偏移，避免每圈轨迹完全重合；
- * 4. 用单调时钟推进，输出位置、朝向与速度。
+ * 3. 闭环时每圈给一个有界平滑偏移，避免每圈轨迹完全重合，同时不会随圈数无限漂移；
+ * 4. 用单调时钟推进，输出位置、朝向、速度与累计距离。
  *
  * 路线为空时不做任何插值：位置固定在 [holdOrigin]（没有配置起点时用 0,0），
  * 速度恒为 0，由上层负责提示用户。
@@ -25,6 +25,7 @@ class RouteEngine(
     private val paceSecPerKm: Int,
     private val startNanos: Long = 0L,
     holdOrigin: GeoPoint? = null,
+    private val initialDistanceM: Double = 0.0,
 ) {
     companion object {
         private const val RESAMPLE_STEP_M = 3.0
@@ -39,6 +40,7 @@ class RouteEngine(
         val headingDeg: Double,
         val speedMps: Double,
         val lap: Int,
+        val distanceM: Double = 0.0,
     )
 
     private val origin: GeoPoint
@@ -79,6 +81,7 @@ class RouteEngine(
                 headingDeg = 0.0,
                 speedMps = 0.0,
                 lap = 0,
+                distanceM = 0.0,
             )
         }
 
@@ -91,11 +94,12 @@ class RouteEngine(
         val a1 = 0.04
         val a2 = 0.02
         val speed = baseSpeed * (1.0 + a1 * sin(w1 * t) + a2 * sin(w2 * t))
-        val distance = baseSpeed * (
+        val deltaDistance = baseSpeed * (
             t
                 + a1 / w1 * (1.0 - cos(w1 * t))
                 + a2 / w2 * (1.0 - cos(w2 * t))
             )
+        val distance = initialDistanceM.coerceAtLeast(0.0) + deltaDistance
 
         // 非闭环：跑完全程后停在终点。
         if (!loop && distance >= totalM) {
@@ -111,6 +115,7 @@ class RouteEngine(
                 headingDeg = heading,
                 speedMps = 0.0,
                 lap = 0,
+                distanceM = totalM,
             )
         }
 
@@ -121,8 +126,13 @@ class RouteEngine(
             distance.coerceAtMost(totalM)
         }
         val (pt, heading) = pointAt(d)
-        val offsetPt = if (loop) {
-            PlanarPoint(pt.x + LAP_OFFSET_X_M * lap, pt.y + LAP_OFFSET_Y_M * lap)
+        // 用连续圈数的有界正弦/余弦偏移替代线性累加，既避免每圈完全重合，
+        // 又保证多圈后始终留在赛道 ±1.2m 范围内且换圈无瞬移跳变。
+        val offsetPt = if (loop && totalM > 0.0) {
+            val continuousLap = distance / totalM
+            val ox = LAP_OFFSET_X_M * sin(continuousLap * 1.7)
+            val oy = LAP_OFFSET_Y_M * sin(continuousLap * 1.3)
+            PlanarPoint(pt.x + ox, pt.y + oy)
         } else {
             pt
         }
@@ -132,6 +142,7 @@ class RouteEngine(
             headingDeg = heading,
             speedMps = speed.coerceAtLeast(0.0),
             lap = lap,
+            distanceM = distance,
         )
     }
 

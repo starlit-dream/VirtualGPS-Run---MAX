@@ -798,7 +798,7 @@ private fun XposedInjectionCard(
                     Spacer(Modifier.height(4.dp))
                     Text(
                         "数据源: " + when (status.providerReachable) {
-                            true -> "provider 正常"
+                            true -> "本进程 provider 自检正常（目标 App 视包可见性）"
                             false -> "provider 不可达"
                             null -> "检测中…"
                         },

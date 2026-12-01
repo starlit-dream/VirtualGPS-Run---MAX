@@ -94,7 +94,20 @@ class ConfigStore(private val prefs: SharedPreferences) {
         const val MIN_PACE = 120
         const val MAX_PACE = 900
 
-        fun local(context: Context): ConfigStore =
-            ConfigStore(context.getSharedPreferences(ConfigKeys.PREFS, Context.MODE_PRIVATE))
+        /**
+         * 在 LSPosed 激活环境下优先尝试 MODE_WORLD_READABLE，使 remote prefs 兜底通道
+         * 也能读到前端最新写入；未激活或系统拒绝时安全回退到 MODE_PRIVATE。
+         */
+        @Suppress("DEPRECATION")
+        fun openLocalPrefs(context: Context): SharedPreferences {
+            val appCtx = context.applicationContext
+            return try {
+                appCtx.getSharedPreferences(ConfigKeys.PREFS, Context.MODE_WORLD_READABLE)
+            } catch (_: SecurityException) {
+                appCtx.getSharedPreferences(ConfigKeys.PREFS, Context.MODE_PRIVATE)
+            }
+        }
+
+        fun local(context: Context): ConfigStore = ConfigStore(openLocalPrefs(context))
     }
 }

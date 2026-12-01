@@ -43,11 +43,10 @@ class XposedEntry : XposedModule() {
                 return
             }
 
+            // 无论启动时 enabled 是否为 true，都安装 hook；
+            // 各 hook 内部通过 liveConfig.isEnabled() 实时决定是否放行原方法，
+            // 这样前端开启/关闭开关可热生效，无需强杀重启目标应用。
             val liveConfig = LiveConfig(remotePrefs())
-            if (!liveConfig.isEnabled()) {
-                log(Log.INFO, TAG, "module disabled, skip package=$pkg")
-                return
-            }
             log(Log.INFO, TAG, "hook package=$pkg " + liveConfig.describe())
 
             LocationHooker(this, liveConfig).install()

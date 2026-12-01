@@ -17,12 +17,15 @@ import java.util.function.Consumer
 /**
  * 进程内 LocationManager hook。
  *
- * - getLastKnownLocation / getCurrentLocation：直接返回合成 Location（不调用原方法）。
+ * - getLastKnownLocation / getCurrentLocation：直接返回合成 Location（不调用原方法），
+ *   覆盖全部同名重载，并按调用方传入的 Executor 派发异步回调；
  * - requestLocationUpdates 全部重载：拦截注册，改由 [LocationFeeder] 周期性回调合成
- *   Location；PendingIntent 重载只阻断真实注册（无法安全注入 location extra，见文档）。
+ *   Location；PendingIntent 重载只阻断真实注册；
+ * - removeUpdates 全部重载：停止对应 listener 的 [LocationFeeder]，避免内存泄漏与幽灵回调；
  * - isProviderEnabled：gps/network/fused 恒返回 true。
  *
- * 配置由 [LiveConfig] 实时提供；`enabled=false` 时所有 hook 走原方法。
+ * 配置由 [LiveConfig] 实时提供；`enabled=false` 时所有 hook 走原方法，且已启动的 feeder
+ * 也会暂停推送合成位置。
  */
 class LocationHooker(
     private val module: XposedModule,
@@ -41,18 +44,23 @@ class LocationHooker(
         hookGetLastKnown(clazz)
         hookGetCurrent(clazz)
         hookRequestUpdates(clazz)
+        hookRemoveUpdates(clazz)
         hookIsProviderEnabled(clazz)
     }
 
     private fun hookGetLastKnown(clazz: Class<*>) {
-        val method = findMethod(clazz, "getLastKnownLocation") ?: return
-        module.hook(method).intercept { chain ->
-            if (!liveConfig.isEnabled()) return@intercept chain.proceed()
-            Diagnostics.hit("getLastKnownLocation")
-            val provider = chain.args.firstOrNull() as? String ?: LocationManager.GPS_PROVIDER
-            locationFactory.mockLocation(provider, SystemClock.elapsedRealtimeNanos())
+        for (method in clazz.methods) {
+            if (method.name != "getLastKnownLocation") continue
+            val types = method.parameterTypes
+            if (types.isEmpty() || types[0] != String::class.java) continue
+            module.hook(method).intercept { chain ->
+                if (!liveConfig.isEnabled()) return@intercept chain.proceed()
+                Diagnostics.hit("getLastKnownLocation")
+                val provider = chain.args.firstOrNull() as? String ?: LocationManager.GPS_PROVIDER
+                locationFactory.mockLocation(provider, SystemClock.elapsedRealtimeNanos())
+            }
+            deoptimize(method)
         }
-        deoptimize(method)
     }
 
     private fun hookGetCurrent(clazz: Class<*>) {
@@ -62,10 +70,19 @@ class LocationHooker(
             if (types.isEmpty() || types[0] != String::class.java) continue
             module.hook(method).intercept { chain ->
                 if (!liveConfig.isEnabled()) return@intercept chain.proceed()
-                val provider = chain.args.firstOrNull() as? String ?: LocationManager.GPS_PROVIDER
-                val consumer = chain.args.lastOrNull() as? Consumer<Location>
+                val args = chain.args
+                val provider = args.firstOrNull() as? String ?: LocationManager.GPS_PROVIDER
+                val executor = args.firstOrNull { it is Executor } as? Executor
+                @Suppress("UNCHECKED_CAST")
+                val consumer = args.lastOrNull() as? Consumer<Location>
                 val loc = locationFactory.mockLocation(provider, SystemClock.elapsedRealtimeNanos())
-                consumer?.accept(loc)
+                if (consumer != null) {
+                    if (executor != null) {
+                        executor.execute { consumer.accept(loc) }
+                    } else {
+                        consumer.accept(loc)
+                    }
+                }
                 null
             }
             deoptimize(method)
@@ -86,8 +103,11 @@ class LocationHooker(
                 if (listener != null) {
                     Diagnostics.hit("requestLocationUpdates")
                     try {
+                        stopFeedersFor(listener)
                         val feeder = LocationFeeder(provider, listener, executor, looper)
-                        feeders += feeder
+                        synchronized(feeders) {
+                            feeders += feeder
+                        }
                         feeder.start()
                     } catch (t: Throwable) {
                         Log.w(TAG, "start location feeder failed: ${t.message}")
@@ -99,22 +119,55 @@ class LocationHooker(
         }
     }
 
-    private fun hookIsProviderEnabled(clazz: Class<*>) {
-        val method = findMethod(clazz, "isProviderEnabled") ?: return
-        module.hook(method).intercept { chain ->
-            if (!liveConfig.isEnabled()) return@intercept chain.proceed()
-            val provider = chain.args.firstOrNull() as? String
-            if (
-                provider == LocationManager.GPS_PROVIDER ||
-                provider == LocationManager.NETWORK_PROVIDER ||
-                provider == LocationManager.FUSED_PROVIDER
-            ) {
-                true
-            } else {
+    private fun hookRemoveUpdates(clazz: Class<*>) {
+        for (method in clazz.methods) {
+            if (method.name != "removeUpdates") continue
+            module.hook(method).intercept { chain ->
+                val listener = chain.args.firstOrNull { it is LocationListener } as? LocationListener
+                if (listener != null) {
+                    stopFeedersFor(listener)
+                }
                 chain.proceed()
             }
+            deoptimize(method)
         }
-        deoptimize(method)
+    }
+
+    private fun hookIsProviderEnabled(clazz: Class<*>) {
+        for (method in clazz.methods) {
+            if (method.name != "isProviderEnabled") continue
+            val types = method.parameterTypes
+            if (types.size != 1 || types[0] != String::class.java) continue
+            module.hook(method).intercept { chain ->
+                if (!liveConfig.isEnabled()) return@intercept chain.proceed()
+                val provider = chain.args.firstOrNull() as? String
+                if (
+                    provider == LocationManager.GPS_PROVIDER ||
+                    provider == LocationManager.NETWORK_PROVIDER ||
+                    provider == LocationManager.FUSED_PROVIDER
+                ) {
+                    true
+                } else {
+                    chain.proceed()
+                }
+            }
+            deoptimize(method)
+        }
+    }
+
+    private fun stopFeedersFor(listener: LocationListener) {
+        val toStop = mutableListOf<LocationFeeder>()
+        synchronized(feeders) {
+            val iter = feeders.iterator()
+            while (iter.hasNext()) {
+                val f = iter.next()
+                if (f.listener === listener) {
+                    toStop += f
+                    iter.remove()
+                }
+            }
+        }
+        toStop.forEach { it.stop() }
     }
 
     private fun extractProvider(args: List<Any?>): String {
@@ -130,15 +183,6 @@ class LocationHooker(
         return LocationManager.FUSED_PROVIDER
     }
 
-    private fun findMethod(clazz: Class<*>, name: String): Method? {
-        for (method in clazz.methods) {
-            if (method.name == name) {
-                return method
-            }
-        }
-        return null
-    }
-
     private fun deoptimize(method: Method) {
         try {
             module.deoptimize(method)
@@ -148,19 +192,30 @@ class LocationHooker(
 
     private inner class LocationFeeder(
         private val provider: String,
-        private val listener: LocationListener,
+        val listener: LocationListener,
         private val executor: Executor?,
         looper: Looper?,
     ) : Runnable {
         private val handler = Handler(looper ?: Looper.getMainLooper())
+
+        @Volatile
         private var stopped = false
 
         fun start() {
             handler.post(this)
         }
 
+        fun stop() {
+            stopped = true
+            handler.removeCallbacks(this)
+        }
+
         override fun run() {
             if (stopped) return
+            if (!liveConfig.isEnabled()) {
+                handler.postDelayed(this, FEED_INTERVAL_MS)
+                return
+            }
             try {
                 Diagnostics.hit("feed:$provider")
                 val loc = locationFactory.mockLocation(provider, SystemClock.elapsedRealtimeNanos())
@@ -170,14 +225,18 @@ class LocationHooker(
                         "spd=${"%.2f".format(loc.speed)} acc=${loc.accuracy}",
                 )
                 if (executor != null) {
-                    executor.execute { listener.onLocationChanged(loc) }
+                    executor.execute {
+                        if (!stopped) listener.onLocationChanged(loc)
+                    }
                 } else {
                     listener.onLocationChanged(loc)
                 }
             } catch (t: Throwable) {
                 Log.w(TAG, "feed location failed: ${t.message}")
             }
-            handler.postDelayed(this, FEED_INTERVAL_MS)
+            if (!stopped) {
+                handler.postDelayed(this, FEED_INTERVAL_MS)
+            }
         }
     }
 }
