@@ -12,15 +12,15 @@ import kotlin.math.sqrt
 import kotlin.random.Random
 
 /**
- * 五路运动信号合成器，所有通道共用同一个单调时间基准
+ * 多路运动信号合成器，所有通道共用同一个单调时间基准
  * （由调用方传入 SystemClock.elapsedRealtimeNanos()）。
  *
- * - 加速度计 = 机体系线性加速度 + 重力分量 + 每步一次高斯冲击 + 噪声
- * - 陀螺仪   = 偏航角速度 + 零偏 + 噪声
- * - 旋转矢量 = 对陀螺积分得到的四元数；加速度计里的重力方向由该四元数旋出，
- *              二者按构造自洽
- * - 步数     = 按配速换算步频（165–180 spm），DETECTOR 与 COUNTER 独立消费，
- *              不会被高频加速度/陀螺仪回调提前吞掉
+ * - 重力矢量   = 由旋转矢量四元数旋出的机体系重力分量
+ * - 线性加速度 = 机体系前向/侧向加速度 + 每步一次高斯冲击 + 噪声
+ * - 加速度计   = 重力矢量 + 线性加速度（按构造与 GRAVITY / LINEAR_ACCELERATION 自洽）
+ * - 陀螺仪     = 偏航角速度 + 零偏 + 噪声
+ * - 旋转矢量   = 对陀螺积分得到的四元数（同步覆盖 ROTATION_VECTOR / GAME_ROTATION_VECTOR）
+ * - 步数       = 按配速换算步频（165–180 spm），DETECTOR 与 COUNTER 独立消费
  *
  * 线程安全：多路传感器与步数定时器可能并发调用，内部统一加锁并对 5ms 内的连续采样复用
  * 同一帧运动学状态，避免极小 dt 引发导数尖峰。
@@ -48,6 +48,8 @@ class MotionSynth(
     data class Frame(
         val elapsedNanos: Long,
         val accel: FloatArray,
+        val gravity: FloatArray,
+        val linearAccel: FloatArray,
         val gyro: FloatArray,
         val rotationVector: FloatArray,
         val stepDetected: Boolean,
@@ -137,10 +139,17 @@ class MotionSynth(
         val gravityBody = rotateVector(doubleArrayOf(0.0, 0.0, -GRAVITY), conjugate(quat))
         val stepImpulse = stepImpulseAt(elapsedNanos)
 
-        val accel = FloatArray(3)
-        accel[0] = (gravityBody[0] + forwardAccel + stepImpulse + gauss(ACCEL_NOISE)).toFloat()
-        accel[1] = (gravityBody[1] + lateralAccel + gauss(ACCEL_NOISE)).toFloat()
-        accel[2] = (gravityBody[2] + gauss(ACCEL_NOISE * 0.5)).toFloat()
+        val gravity = FloatArray(3) { i -> gravityBody[i].toFloat() }
+        val linearAccel = floatArrayOf(
+            (forwardAccel + stepImpulse + gauss(ACCEL_NOISE)).toFloat(),
+            (lateralAccel + gauss(ACCEL_NOISE)).toFloat(),
+            gauss(ACCEL_NOISE * 0.5).toFloat(),
+        )
+        val accel = floatArrayOf(
+            gravity[0] + linearAccel[0],
+            gravity[1] + linearAccel[1],
+            gravity[2] + linearAccel[2],
+        )
 
         val gyro = FloatArray(3)
         for (i in 0 until 3) {
@@ -155,6 +164,8 @@ class MotionSynth(
         return Frame(
             elapsedNanos = elapsedNanos,
             accel = accel,
+            gravity = gravity,
+            linearAccel = linearAccel,
             gyro = gyro,
             rotationVector = rotationVector,
             stepDetected = pendingStepDetections > 0,
@@ -204,11 +215,17 @@ class MotionSynth(
             quatInitialized = true
         }
         val gravityBody = rotateVector(doubleArrayOf(0.0, 0.0, -GRAVITY), conjugate(quat))
-
-        val accel = FloatArray(3)
-        accel[0] = (gravityBody[0] + gauss(ACCEL_NOISE)).toFloat()
-        accel[1] = (gravityBody[1] + gauss(ACCEL_NOISE)).toFloat()
-        accel[2] = (gravityBody[2] + gauss(ACCEL_NOISE * 0.5)).toFloat()
+        val gravity = FloatArray(3) { i -> gravityBody[i].toFloat() }
+        val linearAccel = floatArrayOf(
+            gauss(ACCEL_NOISE).toFloat(),
+            gauss(ACCEL_NOISE).toFloat(),
+            gauss(ACCEL_NOISE * 0.5).toFloat(),
+        )
+        val accel = floatArrayOf(
+            gravity[0] + linearAccel[0],
+            gravity[1] + linearAccel[1],
+            gravity[2] + linearAccel[2],
+        )
 
         val gyro = FloatArray(3)
         for (i in 0 until 3) {
@@ -224,6 +241,8 @@ class MotionSynth(
         return Frame(
             elapsedNanos = elapsedNanos,
             accel = accel,
+            gravity = gravity,
+            linearAccel = linearAccel,
             gyro = gyro,
             rotationVector = rotationVector,
             stepDetected = false,

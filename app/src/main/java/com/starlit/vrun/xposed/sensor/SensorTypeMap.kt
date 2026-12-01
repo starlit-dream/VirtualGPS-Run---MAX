@@ -13,7 +13,7 @@ import java.util.concurrent.ConcurrentHashMap
  * 2. BaseEventQueue.mManager -> SensorManager.getSensorList(TYPE_ALL)，
  *    再用 Sensor.getHandle() / mHandle 反射取 handle。
  *
- * 若完全拿不到 handle，则退回用 type 作为索引（仅覆盖我们关心的五个 type）。
+ * 若完全拿不到 handle，则退回用 type 作为索引（仅覆盖我们关心的传感器类型）。
  */
 class SensorTypeMap {
 
@@ -67,8 +67,11 @@ class SensorTypeMap {
         const val UNKNOWN = -1
         val COVERED_TYPES = setOf(
             Sensor.TYPE_ACCELEROMETER,
+            Sensor.TYPE_GRAVITY,
+            Sensor.TYPE_LINEAR_ACCELERATION,
             Sensor.TYPE_GYROSCOPE,
             Sensor.TYPE_ROTATION_VECTOR,
+            Sensor.TYPE_GAME_ROTATION_VECTOR,
             Sensor.TYPE_STEP_DETECTOR,
             Sensor.TYPE_STEP_COUNTER,
         )

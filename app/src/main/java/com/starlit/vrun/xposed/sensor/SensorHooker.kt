@@ -16,7 +16,7 @@ import java.util.WeakHashMap
 /**
  * hook SystemSensorManager$SensorEventQueue.dispatchSensorEvent(int, float[], int, long)。
  *
- * - 连续传感器（加速度计/陀螺仪/旋转矢量）：在 before 阶段覆写 values；
+ * - 连续传感器（加速度计/重力/线性加速度/陀螺仪/旋转矢量/游戏旋转矢量）：在 before 阶段覆写 values；
  * - 步数传感器（STEP_DETECTOR / STEP_COUNTER）：
  *   1. 手机静止时硬件不会触发事件，因此额外监听 BaseEventQueue.addSensor/removeSensor/dispose，
  *      由内部定时器按合成步频主动向已注册的 SensorEventQueue 派发步数事件；
@@ -119,11 +119,19 @@ class SensorHooker(
                     val frame = motionSynth.synthesize(now)
                     copyInto(values, frame.accel)
                 }
+                Sensor.TYPE_GRAVITY -> {
+                    val frame = motionSynth.synthesize(now)
+                    copyInto(values, frame.gravity)
+                }
+                Sensor.TYPE_LINEAR_ACCELERATION -> {
+                    val frame = motionSynth.synthesize(now)
+                    copyInto(values, frame.linearAccel)
+                }
                 Sensor.TYPE_GYROSCOPE -> {
                     val frame = motionSynth.synthesize(now)
                     copyInto(values, frame.gyro)
                 }
-                Sensor.TYPE_ROTATION_VECTOR -> {
+                Sensor.TYPE_ROTATION_VECTOR, Sensor.TYPE_GAME_ROTATION_VECTOR -> {
                     val frame = motionSynth.synthesize(now)
                     copyInto(values, frame.rotationVector)
                 }

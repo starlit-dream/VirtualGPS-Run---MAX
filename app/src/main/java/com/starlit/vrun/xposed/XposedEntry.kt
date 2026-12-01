@@ -6,6 +6,7 @@ import android.util.Log
 import androidx.annotation.RequiresApi
 import com.starlit.vrun.xposed.config.ConfigKeys
 import com.starlit.vrun.xposed.config.LiveConfig
+import com.starlit.vrun.xposed.location.CellWifiHooker
 import com.starlit.vrun.xposed.location.LocationHooker
 import com.starlit.vrun.xposed.sensor.SensorHooker
 import io.github.libxposed.api.XposedModule
@@ -50,6 +51,7 @@ class XposedEntry : XposedModule() {
             log(Log.INFO, TAG, "hook package=$pkg " + liveConfig.describe())
 
             LocationHooker(this, liveConfig).install()
+            CellWifiHooker(this, liveConfig).install()
             SensorHooker(this, liveConfig).install()
         } catch (t: Throwable) {
             log(Log.ERROR, TAG, "install hooks failed for $pkg", t)
