@@ -31,6 +31,8 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -59,7 +61,11 @@ import com.virtualrun.app.map.CHINA_MAP_MIN_ZOOM_LEVEL
 import com.virtualrun.app.map.ChinaMapTileSource
 import com.virtualrun.app.map.MapMode
 import com.virtualrun.app.map.CoordinateConverter
+import com.virtualrun.app.model.SavedRoute
 import com.virtualrun.app.service.MockLocationService
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import org.osmdroid.events.MapEventsReceiver
 import org.osmdroid.util.GeoPoint
 import org.osmdroid.views.MapView
@@ -102,6 +108,8 @@ fun OSMapScreen(viewModel: MainViewModel) {
     val isLoopMode by viewModel.isLoopMode.collectAsState()
     val currentSpeed by viewModel.speed.collectAsState()
     val xposedStatus by viewModel.xposedStatus.collectAsState()
+    val savedRoutes by viewModel.savedRoutes.collectAsState()
+    val cameraFocusTarget by viewModel.cameraFocusTarget.collectAsState()
     val latestIsRunning by rememberUpdatedState(isRunning)
     val latestIsLoopMode by rememberUpdatedState(isLoopMode)
 
@@ -120,6 +128,7 @@ fun OSMapScreen(viewModel: MainViewModel) {
     var wasRunning by remember { mutableStateOf(false) }
     var uiError by remember { mutableStateOf<RunUiError?>(null) }
     var xposedExpanded by remember { mutableStateOf(false) }
+    var showRouteHistory by remember { mutableStateOf(false) }
 
     val animatedProgress = remember { Animatable(0f) }
     var animatedProgressLap by remember { mutableIntStateOf(0) }
@@ -169,6 +178,14 @@ fun OSMapScreen(viewModel: MainViewModel) {
     // 展开卡片时重新 ping 一次配置通道，确认 provider 是否真能被外部调用。
     LaunchedEffect(xposedExpanded) {
         if (xposedExpanded) viewModel.refreshProviderStatus()
+    }
+
+    // 启动恢复上次路线或加载历史路线时，自动移动镜头到路线中心。
+    LaunchedEffect(mapView, cameraFocusTarget) {
+        val mv = mapView ?: return@LaunchedEffect
+        val target = cameraFocusTarget ?: return@LaunchedEffect
+        mv.controller.animateTo(GeoPoint(target.latitude, target.longitude), 17.0, 700L)
+        viewModel.consumeCameraFocus()
     }
 
     DisposableEffect(lifecycleOwner, mapView) {
@@ -434,6 +451,14 @@ fun OSMapScreen(viewModel: MainViewModel) {
                 }
             ) {
                 Text(if (mapMode == MapMode.ROAD) "卫星" else "普通", modifier = Modifier.padding(horizontal = 8.dp))
+            }
+            SmallFloatingActionButton(
+                onClick = { showRouteHistory = true },
+                shape = CircleShape,
+                containerColor = MaterialTheme.colorScheme.surface,
+                modifier = Modifier.semantics { contentDescription = "历史路线" }
+            ) {
+                Icon(Icons.Default.History, contentDescription = "历史路线", tint = MaterialTheme.colorScheme.primary)
             }
             SmallFloatingActionButton(
                 onClick = {
@@ -715,6 +740,35 @@ fun OSMapScreen(viewModel: MainViewModel) {
             }
         )
     }
+
+    if (showRouteHistory) {
+        RouteHistoryDialog(
+            routes = savedRoutes,
+            canSaveCurrent = routePoints.size >= 2,
+            isRunning = isRunning,
+            onDismiss = { showRouteHistory = false },
+            onSaveCurrent = { customName ->
+                if (viewModel.saveCurrentRoute(customName)) {
+                    Toast.makeText(context, "已保存当前路线", Toast.LENGTH_SHORT).show()
+                }
+            },
+            onLoadRoute = { route ->
+                if (isRunning) {
+                    Toast.makeText(context, "请先停止当前跑步再切换路线", Toast.LENGTH_SHORT).show()
+                } else {
+                    viewModel.loadSavedRoute(route)
+                    showRouteHistory = false
+                    Toast.makeText(context, "已加载路线：${route.name}", Toast.LENGTH_SHORT).show()
+                }
+            },
+            onRenameRoute = { id, newName ->
+                viewModel.renameSavedRoute(id, newName)
+            },
+            onDeleteRoute = { id ->
+                viewModel.deleteSavedRoute(id)
+            },
+        )
+    }
 }
 
 fun formatDuration(seconds: Long): String {
@@ -843,4 +897,162 @@ private fun coordModeLabel(coordMode: Int): String = when (coordMode) {
     1 -> "坐标 原样"
     2 -> "坐标 反向"
     else -> "坐标 自动"
+}
+
+
+@Composable
+private fun RouteHistoryDialog(
+    routes: List<SavedRoute>,
+    canSaveCurrent: Boolean,
+    isRunning: Boolean,
+    onDismiss: () -> Unit,
+    onSaveCurrent: (String?) -> Unit,
+    onLoadRoute: (SavedRoute) -> Unit,
+    onRenameRoute: (String, String) -> Unit,
+    onDeleteRoute: (String) -> Unit,
+) {
+    var saveNameInput by remember { mutableStateOf("") }
+    var renamingRoute by remember { mutableStateOf<SavedRoute?>(null) }
+    var renameInput by remember { mutableStateOf("") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("历史路线", fontWeight = FontWeight.Bold) },
+        text = {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                if (canSaveCurrent) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        OutlinedTextField(
+                            value = saveNameInput,
+                            onValueChange = { saveNameInput = it },
+                            placeholder = { Text("路线名称（可留空）", fontSize = 13.sp) },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Button(
+                            onClick = {
+                                onSaveCurrent(saveNameInput)
+                                saveNameInput = ""
+                            },
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                        ) {
+                            Text("保存", fontSize = 13.sp)
+                        }
+                    }
+                    Spacer(Modifier.height(12.dp))
+                }
+
+                if (routes.isEmpty()) {
+                    Text(
+                        "暂无历史路线。开始跑步时会自动记住当前路线，也可以直接点击上方保存。",
+                        fontSize = 13.sp,
+                        color = Color.Gray,
+                    )
+                } else {
+                    LazyColumn(
+                        modifier = Modifier.fillMaxWidth().heightIn(max = 320.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        items(routes, key = { it.id }) { route ->
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = MaterialTheme.colorScheme.background,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { onLoadRoute(route) },
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            route.name,
+                                            fontWeight = FontWeight.SemiBold,
+                                            fontSize = 14.sp,
+                                        )
+                                        Spacer(Modifier.height(2.dp))
+                                        val distKm = route.distanceMeters / 1000f
+                                        val modeText = if (route.isLoop) "闭环" else "单程"
+                                        val timeText = SimpleDateFormat("MM-dd HH:mm", Locale.getDefault())
+                                            .format(Date(route.updatedAtMs))
+                                        Text(
+                                            "${"%.2f".format(distKm)} km · ${route.points.size}点 · $modeText · $timeText",
+                                            fontSize = 11.sp,
+                                            color = Color.Gray,
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = {
+                                            renamingRoute = route
+                                            renameInput = route.name
+                                        },
+                                        modifier = Modifier.size(34.dp),
+                                    ) {
+                                        Icon(
+                                            Icons.Default.Edit,
+                                            contentDescription = "重命名路线",
+                                            tint = Color.Gray,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = { onDeleteRoute(route.id) },
+                                        modifier = Modifier.size(34.dp),
+                                    ) {
+                                        Icon(
+                                            Icons.Default.Delete,
+                                            contentDescription = "删除路线",
+                                            tint = StopRed,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if (isRunning && routes.isNotEmpty()) {
+                    Spacer(Modifier.height(6.dp))
+                    Text("跑步进行中，停止后可切换历史路线", fontSize = 11.sp, color = Color.Gray)
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("关闭") }
+        },
+    )
+
+    renamingRoute?.let { target ->
+        AlertDialog(
+            onDismissRequest = { renamingRoute = null },
+            title = { Text("重命名路线") },
+            text = {
+                OutlinedTextField(
+                    value = renameInput,
+                    onValueChange = { renameInput = it },
+                    singleLine = true,
+                    placeholder = { Text("输入新名称") },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        if (renameInput.isNotBlank()) {
+                            onRenameRoute(target.id, renameInput)
+                        }
+                        renamingRoute = null
+                    },
+                ) { Text("确定") }
+            },
+            dismissButton = {
+                TextButton(onClick = { renamingRoute = null }) { Text("取消") }
+            },
+        )
+    }
 }

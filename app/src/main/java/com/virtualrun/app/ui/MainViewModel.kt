@@ -13,6 +13,8 @@ import com.google.android.gms.maps.model.LatLng
 import com.starlit.vrun.xposed.config.ConfigStore
 import com.virtualrun.app.algorithm.TrajectoryUtils
 import com.virtualrun.app.map.CoordinateConverter
+import com.virtualrun.app.model.RouteHistoryStore
+import com.virtualrun.app.model.SavedRoute
 import com.virtualrun.app.service.MockLocationService
 import com.virtualrun.app.service.XposedKeepAliveService
 import com.virtualrun.app.xposed.XposedConfigWriter
@@ -71,7 +73,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _xposedStatus = MutableStateFlow(XposedStatus())
     val xposedStatus: StateFlow<XposedStatus> = _xposedStatus.asStateFlow()
 
+    private val _savedRoutes = MutableStateFlow<List<SavedRoute>>(emptyList())
+    val savedRoutes: StateFlow<List<SavedRoute>> = _savedRoutes.asStateFlow()
+
+    /** 加载历史路线或启动恢复上次路线后，通知地图镜头聚焦到该点（GCJ-02）。 */
+    private val _cameraFocusTarget = MutableStateFlow<LatLng?>(null)
+    val cameraFocusTarget: StateFlow<LatLng?> = _cameraFocusTarget.asStateFlow()
+
     private val xposedWriter by lazy { XposedConfigWriter(getApplication<Application>()) }
+    private val routeHistoryStore by lazy { RouteHistoryStore(getApplication<Application>()) }
 
     /** Xposed 模式下的界面进度协程。不走前台服务，也就不需要模拟位置权限。 */
     private var uiTickerJob: Job? = null
@@ -89,7 +99,67 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             routePointCount = countRoutePoints(config.routeJson),
             coordMode = config.coordMode,
         )
+        _savedRoutes.value = routeHistoryStore.loadHistory()
+        routeHistoryStore.loadLastRoute()?.let { last ->
+            _routePoints.value = last.points
+            _isLoopMode.value = last.isLoop
+            _cameraFocusTarget.value = routeCenter(last.points)
+        }
         refreshProviderStatus()
+    }
+
+    fun consumeCameraFocus() {
+        _cameraFocusTarget.value = null
+    }
+
+    fun saveCurrentRoute(customName: String? = null): Boolean {
+        val pts = _routePoints.value
+        if (pts.size < 2) return false
+        _savedRoutes.value = routeHistoryStore.saveToHistory(
+            points = pts,
+            isLoop = _isLoopMode.value,
+            paceMinPerKm = _basePace.value,
+            customName = customName,
+        )
+        routeHistoryStore.saveLastRoute(pts, _isLoopMode.value, _basePace.value)
+        return true
+    }
+
+    fun loadSavedRoute(route: SavedRoute) {
+        if (_isRunning.value || route.points.size < 2) return
+        _routePoints.value = route.points
+        _isLoopMode.value = route.isLoop
+        _progress.value = 0f
+        _lapCount.value = 0
+        _currentLocation.value = null
+        _speed.value = 0f
+        _basePace.value = route.paceMinPerKm.coerceIn(3f, 15f)
+        _cameraFocusTarget.value = routeCenter(route.points)
+        routeHistoryStore.saveLastRoute(route.points, route.isLoop, _basePace.value)
+        val firstOrigin = convertMapPoint(route.points.first())
+        syncXposed(
+            loop = route.isLoop,
+            paceSecPerKm = (_basePace.value * 60f).roundToInt().coerceIn(ConfigStore.MIN_PACE, ConfigStore.MAX_PACE),
+            routeJson = buildRouteJson(route.points),
+            paused = true,
+            originLat = firstOrigin.first,
+            originLng = firstOrigin.second,
+        )
+    }
+
+    fun renameSavedRoute(id: String, newName: String) {
+        _savedRoutes.value = routeHistoryStore.rename(id, newName)
+    }
+
+    fun deleteSavedRoute(id: String) {
+        _savedRoutes.value = routeHistoryStore.delete(id)
+    }
+
+    private fun routeCenter(points: List<LatLng>): LatLng? {
+        if (points.isEmpty()) return null
+        val avgLat = points.map { it.latitude }.average()
+        val avgLng = points.map { it.longitude }.average()
+        return LatLng(avgLat, avgLng)
     }
 
     /**
@@ -182,6 +252,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 if (TrajectoryUtils.calculateDistance(last, start) > 5f) {
                     _routePoints.value = currentPoints + start
                     _isLoopMode.value = true
+                    routeHistoryStore.saveLastRoute(_routePoints.value, true, _basePace.value)
                     syncXposed(
                         loop = true,
                         routeJson = buildRouteJson(_routePoints.value),
@@ -195,6 +266,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val isFirstPoint = currentPoints.isEmpty()
         _routePoints.value = currentPoints + latLng
         _isLoopMode.value = false
+        routeHistoryStore.saveLastRoute(_routePoints.value, false, _basePace.value)
         // 第一个点作为“没有路线时”的固定起点写入配置，转换规则与当前 coordMode 保持一致。
         val origin = if (isFirstPoint) {
             convertMapPoint(latLng)
@@ -222,6 +294,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (TrajectoryUtils.calculateDistance(last, start) > 1f) {
             _routePoints.value = currentPoints + start
             _isLoopMode.value = true
+            routeHistoryStore.saveLastRoute(_routePoints.value, true, _basePace.value)
             syncXposed(
                 loop = true,
                 routeJson = buildRouteJson(_routePoints.value),
@@ -238,6 +311,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _isLoopMode.value = false
         _currentLocation.value = null
         _speed.value = 0f
+        routeHistoryStore.saveLastRoute(emptyList(), false, _basePace.value)
         syncXposed(
             loop = false,
             routeJson = "",
@@ -305,6 +379,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun startRunning(context: Context) {
         if (_routePoints.value.size < 2) return
+
+        _savedRoutes.value = routeHistoryStore.saveToHistory(
+            points = _routePoints.value,
+            isLoop = _isLoopMode.value,
+            paceMinPerKm = _basePace.value,
+        )
+        routeHistoryStore.saveLastRoute(_routePoints.value, _isLoopMode.value, _basePace.value)
 
         val firstOrigin = convertMapPoint(_routePoints.value.first())
         syncXposed(
